@@ -13,7 +13,7 @@ use s2_render::{
 use s2_sim::{
     BuildingKind, BuildingSite, Economy, GOLDEN_10K_STATE_HASH, HexDir, HexNode, RoadKind,
     SIM_TICK_MS, SimCommand, SimWorld, StorageItem, Tool, Ware, WareDestination, WareType,
-    build_road_auto, build_road_steps, demolish_road, place_flag_entity,
+    build_road_auto, build_road_steps, demolish_road, place_flag_entity, populate_outdoor_demo,
     run_10k_determinism_benchmark,
 };
 use serde::Serialize;
@@ -56,6 +56,70 @@ struct EconomySummary {
     jobs_created: u32,
     deliveries_completed: u32,
     nations: Vec<NationEconomySummary>,
+}
+
+#[derive(Serialize)]
+struct OutdoorAgentSummary {
+    id: u32,
+    player: u8,
+    role: u8,
+    role_name: String,
+    state: String,
+    dir: u8,
+    current: [u16; 2],
+    next: [u16; 2],
+    goal: [u16; 2],
+    progress_permille: u16,
+    speed_permille: u16,
+    work_ticks: u32,
+}
+
+#[derive(Serialize)]
+struct FieldSummary {
+    x: u16,
+    y: u16,
+    player: u8,
+    stage: u8,
+    stage_name: String,
+    ticks_in_stage: u32,
+}
+
+#[derive(Serialize)]
+struct SignSummary {
+    x: u16,
+    y: u16,
+    resource: u8,
+    resource_name: String,
+    size: u8,
+    size_name: String,
+}
+
+#[derive(Serialize)]
+struct OutdoorStatsSummary {
+    trees_planted: u32,
+    trees_felled: u32,
+    fields_harvested: u32,
+    granite_mined: u32,
+    fish_caught: u32,
+    wildlife_hunted: u32,
+    signs_placed: u32,
+    tiles_revealed: u32,
+    sites_leveled: u32,
+}
+
+#[derive(Serialize)]
+struct OutdoorSummary {
+    active: bool,
+    agent_count: usize,
+    agents: Vec<OutdoorAgentSummary>,
+    fields: Vec<FieldSummary>,
+    signs: Vec<SignSummary>,
+    falling_trees: usize,
+    explored_tiles: u32,
+    width: u16,
+    height: u16,
+    scaffolds: Vec<u8>,
+    stats: OutdoorStatsSummary,
 }
 
 #[wasm_bindgen]
@@ -397,6 +461,122 @@ impl WasmGameEngine {
         self.world
             .economy
             .set_storage_release(building_id, item, release)
+    }
+
+    /// Starts the outdoor life demo (#65) on top of the four-nation economy demo.
+    pub fn start_outdoor_demo(&mut self) -> u32 {
+        if self.world.economy.is_empty() {
+            self.world.economy =
+                Economy::build_demo_for_all_nations(self.world.width, self.world.height);
+        }
+        populate_outdoor_demo(&mut self.world);
+        self.terrain_dirty = true;
+        self.world.outdoor.agents.len() as u32
+    }
+
+    pub fn outdoor_agent_count(&self) -> u32 {
+        self.world.outdoor.agents.len() as u32
+    }
+
+    pub fn outdoor_summary_json(&self) -> String {
+        let o = &self.world.outdoor;
+        let agents = o
+            .agents
+            .iter()
+            .map(|a| OutdoorAgentSummary {
+                id: a.id,
+                player: a.player,
+                role: a.role as u8,
+                role_name: a.role.name_de().to_string(),
+                state: format!("{:?}", a.state),
+                dir: a.dir as u8,
+                current: [a.current.x, a.current.y],
+                next: [a.next.x, a.next.y],
+                goal: [a.goal.x, a.goal.y],
+                progress_permille: a.progress_permille,
+                speed_permille: a.speed_permille,
+                work_ticks: a.work_ticks,
+            })
+            .collect();
+        let fields = o
+            .fields
+            .iter()
+            .map(|f| FieldSummary {
+                x: f.node.x,
+                y: f.node.y,
+                player: f.player,
+                stage: f.stage,
+                stage_name: f.stage_name_de().to_string(),
+                ticks_in_stage: f.ticks_in_stage,
+            })
+            .collect();
+        let signs = o
+            .signs
+            .iter()
+            .map(|s| SignSummary {
+                x: s.node.x,
+                y: s.node.y,
+                resource: s.resource as u8,
+                resource_name: s.resource.name_de().to_string(),
+                size: s.size as u8,
+                size_name: s.size.name_de().to_string(),
+            })
+            .collect();
+        let scaffolds = self
+            .world
+            .economy
+            .buildings
+            .iter()
+            .filter(|b| !b.built)
+            .map(|b| b.scaffold_stage())
+            .collect();
+        let summary = OutdoorSummary {
+            active: !o.is_empty(),
+            agent_count: o.agents.len(),
+            agents,
+            fields,
+            signs,
+            falling_trees: o.falling_trees.len(),
+            explored_tiles: o.explored_count(),
+            width: o.width,
+            height: o.height,
+            scaffolds,
+            stats: OutdoorStatsSummary {
+                trees_planted: o.stats.trees_planted,
+                trees_felled: o.stats.trees_felled,
+                fields_harvested: o.stats.fields_harvested,
+                granite_mined: o.stats.granite_mined,
+                fish_caught: o.stats.fish_caught,
+                wildlife_hunted: o.stats.wildlife_hunted,
+                signs_placed: o.stats.signs_placed,
+                tiles_revealed: o.stats.tiles_revealed,
+                sites_leveled: o.stats.sites_leveled,
+            },
+        };
+        serde_json::to_string(&summary).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Returns interpolated outdoor agent positions at sub-tick `alpha`:
+    /// six floats per agent `[worldX, worldY, role, dir, player, t]`.
+    pub fn outdoor_agent_positions(&self, alpha: f32) -> Float32Array {
+        let w = self.world.width;
+        let mut out = Vec::with_capacity(self.world.outdoor.agents.len() * 6);
+        for a in &self.world.outdoor.agents {
+            let p0 = node_world_pos(
+                a.current.x,
+                a.current.y,
+                self.world.heights[a.current.index(w)],
+            );
+            let p1 = node_world_pos(a.next.x, a.next.y, self.world.heights[a.next.index(w)]);
+            let t = a.edge_progress(alpha);
+            out.push(p0.0 + (p1.0 - p0.0) * t);
+            out.push(p0.1 + (p1.1 - p0.1) * t);
+            out.push(a.role as u8 as f32);
+            out.push(a.dir as u8 as f32);
+            out.push(a.player as f32);
+            out.push(t);
+        }
+        Float32Array::from(out.as_slice())
     }
 
     pub fn economy_summary_json(&self) -> String {

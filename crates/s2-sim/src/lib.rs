@@ -6,6 +6,7 @@ pub mod hash;
 pub mod hex;
 pub mod logistics;
 pub mod nation;
+pub mod outdoor;
 pub mod rng;
 pub mod sites;
 pub mod ware;
@@ -26,6 +27,13 @@ pub use logistics::{
     place_flag_entity, road_edge_slopes, spawn_ware_at_flag, step_logistics_tick,
 };
 pub use nation::NationPalette;
+pub use outdoor::{
+    AGENT_SPEED_PERMILLE, AgentState, DepositSize, FALLING_TREE_TICKS, FIELD_STAGE_TICKS,
+    FallingTree, GEOLOGIST_WORK_TICKS, GrainField, OUTDOOR_ROLE_COUNT, OutdoorAgent, OutdoorRole,
+    OutdoorState, OutdoorStats, PLANIERER_WORK_TICKS, ResourceSign, SCOUT_REVEAL_RADIUS,
+    SignResource, interpolated_agent_world_pos, level_site_step, plant_sapling,
+    populate_outdoor_demo, step_outdoor_tick,
+};
 pub use rng::DeterministicRng;
 pub use sites::{
     BuildingSite, TerrainSiteClass, can_host_flag, evaluate_site, incident_triangles,

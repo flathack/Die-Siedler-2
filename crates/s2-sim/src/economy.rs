@@ -198,6 +198,18 @@ impl Default for Economy {
     }
 }
 
+impl Building {
+    /// Visible construction scaffold stage: 1..=4 while under construction, 0 when built.
+    pub fn scaffold_stage(&self) -> u8 {
+        if self.built {
+            return 0;
+        }
+        let total = self.kind.construction_ticks().max(1) as u64;
+        let p = (self.construction_progress as u64) * 4 / total;
+        (p.min(3) as u8) + 1
+    }
+}
+
 impl Economy {
     pub const fn new() -> Self {
         Self {
