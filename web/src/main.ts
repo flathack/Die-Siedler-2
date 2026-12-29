@@ -14,8 +14,10 @@ import initWasm, {
   wasm_decode_xmidi_json,
   wasm_extract_sound_lst_pcm,
   wasm_golden_10k_hash_hex,
+  wasm_ai_golden_hash_hex,
   wasm_inspect_asset_bytes,
   wasm_run_10k_determinism_benchmark_hex,
+  wasm_run_ai_determinism_benchmark_hex,
 } from "./wasm-pkg/s2_wasm.js";
 import { CanvasSampleStats, WebGl2Renderer } from "./webgl";
 
@@ -355,6 +357,9 @@ export interface S2DebugApi {
   ) => boolean;
   importOriginalBobFrames: (bobBytes: Uint8Array, groupId: number, profId: number) => number;
   decodeLstSpritePlayerDiff: (lstBytes: Uint8Array, itemIndex: number) => number;
+  startAiDemo: () => number;
+  runAiDeterminism: () => string;
+  aiGoldenHash: () => string;
   sampleCanvasStats: () => CanvasSampleStats;
   buildSampleWld: (title: string, width: number, height: number) => Uint8Array;
   importLocalAssets: (
@@ -1067,6 +1072,15 @@ async function bootstrap(): Promise<void> {
       s1.free();
       return diffPixels;
     },
+    startAiDemo: () => {
+      const count = engine.start_ai_demo();
+      renderer.uploadTerrain(engine.terrain_vertices());
+      renderNow(0, performance.now() * 0.001);
+      syncHudText();
+      return count;
+    },
+    runAiDeterminism: () => wasm_run_ai_determinism_benchmark_hex(),
+    aiGoldenHash: () => wasm_ai_golden_hash_hex(),
     sampleCanvasStats: () => renderer.sampleCanvasStats(),
     buildSampleWld: (title: string, width: number, height: number) =>
       wasm_build_clean_wld_sample(title, width, height),

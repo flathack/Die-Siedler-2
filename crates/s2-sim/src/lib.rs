@@ -19,7 +19,9 @@ pub use building::{
     BUILDING_KIND_COUNT, BuildCost, BuildingCategory, BuildingKind, MineFoodPreference,
     PlacementClass, RecipeDef, ShipyardMode,
 };
-pub use economy::{Cargo, DEFAULT_TOOL_PRIORITY, Economy, PlayerEconomy, Storage, TransportJob};
+pub use economy::{
+    Building, Cargo, DEFAULT_TOOL_PRIORITY, Economy, PlayerEconomy, Storage, TransportJob,
+};
 pub use hash::CanonicalHasher;
 pub use hex::{HexDir, HexNode, step_clamped, step_toroidal};
 pub use logistics::{

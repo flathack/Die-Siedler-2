@@ -8,9 +8,11 @@ use crate::logistics::{
     LogisticsNetwork, WareDestination, build_road_auto, build_road_steps, demolish_flag,
     demolish_road, place_flag_entity, spawn_ware_at_flag, step_logistics_tick,
 };
-use crate::maritime::{MaritimeState, step_maritime_tick};
-use crate::military::{MilitaryState, step_military_tick};
-use crate::outdoor::{OutdoorState, step_outdoor_tick};
+use crate::maritime::{
+    ExpeditionCommand, MaritimeState, command_expedition, start_expedition, step_maritime_tick,
+};
+use crate::military::{MilitaryState, fire_catapult, launch_attack, step_military_tick};
+use crate::outdoor::{OutdoorRole, OutdoorState, step_outdoor_tick};
 use crate::rng::DeterministicRng;
 use crate::sites::{BuildingSite, recompute_all_sites};
 use crate::ware::{StorageItem, Tool};
@@ -122,6 +124,42 @@ pub enum SimCommand {
     SetShipyardMode {
         building_id: u32,
         build_ships: bool,
+    },
+    LaunchAttack {
+        attacker: u8,
+        target_building_id: u32,
+    },
+    FireCatapult {
+        catapult_id: u32,
+        target_building_id: u32,
+    },
+    LoadCatapultAmmo {
+        building_id: u32,
+    },
+    SetGoldSupply {
+        building_id: u32,
+        enabled: bool,
+    },
+    SetMilitarySliders {
+        player: u8,
+        slot: u8,
+        value: u8,
+    },
+    SendGeologist {
+        player: u8,
+        target: HexNode,
+    },
+    SendScout {
+        player: u8,
+        from: HexNode,
+        target: HexNode,
+    },
+    StartExpedition {
+        harbor_id: u32,
+    },
+    CommandExpedition {
+        expedition_id: u32,
+        cmd: ExpeditionCommand,
     },
 }
 
@@ -613,6 +651,97 @@ impl SimWorld {
                         crate::building::ShipyardMode::Rowboats
                     },
                 );
+            }
+            SimCommand::LaunchAttack {
+                attacker,
+                target_building_id,
+            } => {
+                if !self.military.is_empty() {
+                    let _ = launch_attack(self, attacker, target_building_id);
+                }
+            }
+            SimCommand::FireCatapult {
+                catapult_id,
+                target_building_id,
+            } => {
+                if !self.military.is_empty() {
+                    let _ = fire_catapult(self, catapult_id, target_building_id);
+                }
+            }
+            SimCommand::LoadCatapultAmmo { building_id } => {
+                let info = self.economy.building(building_id).and_then(|b| {
+                    if b.kind == crate::building::BuildingKind::Catapult && b.ammo < 4 {
+                        Some((b.player, b.ammo))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((player, _)) = info {
+                    let storage_idx = self.economy.buildings.iter().position(|s| {
+                        s.player == player
+                            && s.storage
+                                .as_ref()
+                                .map(|st| st.wares[crate::ware::Ware::Granite.index()] > 0)
+                                .unwrap_or(false)
+                    });
+                    if let Some(si) = storage_idx {
+                        if let Some(st) = self.economy.buildings[si].storage.as_mut() {
+                            st.wares[crate::ware::Ware::Granite.index()] -= 1;
+                        }
+                        if let Some(cat) = self.economy.building_mut(building_id) {
+                            cat.ammo = (cat.ammo + 1).min(4);
+                        }
+                    }
+                }
+            }
+            SimCommand::SetGoldSupply {
+                building_id,
+                enabled,
+            } => {
+                if let Some(b) = self.economy.building_mut(building_id) {
+                    b.gold_supply = enabled;
+                }
+            }
+            SimCommand::SetMilitarySliders {
+                player,
+                slot,
+                value,
+            } => {
+                if let Some(s) = self.military.sliders.get_mut(player as usize) {
+                    s.set_ratio(slot, value);
+                }
+            }
+            SimCommand::SendGeologist { player, target } => {
+                if self.outdoor.is_empty() {
+                    self.outdoor = OutdoorState::new_for_world(self.width, self.height);
+                }
+                let w = self.width;
+                let h = self.height;
+                self.outdoor
+                    .spawn_agent(player, OutdoorRole::Geologe, target, target, w, h);
+            }
+            SimCommand::SendScout {
+                player,
+                from,
+                target,
+            } => {
+                if self.outdoor.is_empty() {
+                    self.outdoor = OutdoorState::new_for_world(self.width, self.height);
+                }
+                let w = self.width;
+                let h = self.height;
+                self.outdoor
+                    .spawn_agent(player, OutdoorRole::Kundschafter, from, target, w, h);
+            }
+            SimCommand::StartExpedition { harbor_id } => {
+                if !self.maritime.is_empty() {
+                    let _ = start_expedition(self, harbor_id);
+                }
+            }
+            SimCommand::CommandExpedition { expedition_id, cmd } => {
+                if !self.maritime.is_empty() {
+                    let _ = command_expedition(self, expedition_id, cmd);
+                }
             }
         }
     }
