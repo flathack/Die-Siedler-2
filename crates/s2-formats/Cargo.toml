@@ -1,0 +1,14 @@
+[package]
+name = "s2-formats"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Sichere, speicherbegrenzte Parser fuer Siedler-2-Dateiformate und das eigene Austauschformat"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

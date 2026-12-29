@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust-and-wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - name: Formatierung pruefen
+        run: cargo fmt --all -- --check
+      - name: Clippy pruefen
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Native Rust-Tests ausfuehren
+        run: cargo test --workspace
+      - name: wasm-pack installieren
+        run: curl https://drager.github.io/wasm-pack/installer/init.sh -sSf | sh
+      - name: WebAssembly-Paket bauen
+        run: wasm-pack build crates/s2-wasm --target web --out-dir ../../web/pkg
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Browser-Paket bauen und Paket-Hygiene pruefen
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+      - name: Playwright-Browser-Tests (Chromium & Firefox)
+        working-directory: web
+        run: |
+          npx playwright install --with-deps chromium firefox
+          npm run test:e2e

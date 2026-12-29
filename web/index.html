@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="de">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Die Siedler II · Rust/WASM HD-Browserfassung</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <!-- Startbildschirm (Issue #5, #22, #23, #24, #25) -->
+    <div id="start-screen" class="screen active">
+      <div class="start-backdrop"></div>
+      <div class="start-container">
+        <header class="start-header">
+          <div class="crest">⚔</div>
+          <div>
+            <h1>Die Siedler II · HD-Browserfassung</h1>
+            <p class="subtitle">
+              Deterministische Rust/WebAssembly-Simulation · Eigene HD-Grafik · 100 % lokaler Datenimport
+            </p>
+          </div>
+        </header>
+
+        <div class="start-grid">
+          <section class="panel-card primary-card">
+            <h2>Sofort spielen (ohne Installation)</h2>
+            <p>
+              Die eigenstaendige Demo-Karte <strong>Gruenes Tal</strong> startet direkt im Browser — ganz ohne
+              Originaldateien. Alle Produktionsketten, Wege, Baustellen und Spielstaende sind voll funktionsfaehig.
+            </p>
+            <div class="button-row">
+              <button id="btn-start-demo" class="btn btn-gold">Eigenstaendige Demo starten</button>
+              <button id="btn-start-skirmish" class="btn btn-wood">Freies Spiel vs. KI</button>
+              <button id="btn-start-campaign" class="btn btn-wood">Testkampagne (2 Kapitel)</button>
+              <button id="btn-start-splitscreen" class="btn btn-wood">2 Spieler lokal (Splitscreen)</button>
+              <button id="btn-open-editor" class="btn btn-iron">Karteneditor oeffnen</button>
+            </div>
+          </section>
+
+          <section class="panel-card" id="freeplay-setup-card">
+            <h2>Freies Spiel konfigurieren</h2>
+            <div class="form-grid">
+              <label>
+                Karte
+                <select id="fp-map">
+                  <option value="builtin:demo">Gruenes Tal (Demo · 36×32 · 2 Startplaetze)</option>
+                  <option value="builtin:islands">Zwei Inseln (Seefahrt · 36×24 · 2 Startplaetze)</option>
+                </select>
+              </label>
+              <label>
+                Volk Spieler 1
+                <select id="fp-faction-0">
+                  <option value="romans">Roemer</option>
+                  <option value="vikings">Wikinger</option>
+                  <option value="nubians">Nubier</option>
+                  <option value="japanese">Japaner</option>
+                </select>
+              </label>
+              <label>
+                Gegner (Spieler 2)
+                <select id="fp-p2-mode">
+                  <option value="none">Kein Gegner (Aufbau)</option>
+                  <option value="ai" selected>Computergegner (Wikinger)</option>
+                  <option value="human">Mensch lokal (Splitscreen)</option>
+                </select>
+              </label>
+              <label>
+                Startvorraete
+                <select id="fp-stock">
+                  <option value="vertical_slice_demo">Demo (knapp)</option>
+                  <option value="low">Wenig</option>
+                  <option value="medium" selected>Mittel</option>
+                  <option value="high">Viel</option>
+                </select>
+              </label>
+              <label>
+                Startpositionen
+                <select id="fp-starts">
+                  <option value="fixed_order">Nach Reihenfolge</option>
+                  <option value="random_seeded">Zufaellig (Seed)</option>
+                </select>
+              </label>
+              <label>
+                Aufklaerung (Fog of War)
+                <select id="fp-fog">
+                  <option value="true" selected>An (Standard)</option>
+                  <option value="false">Aus (Alles sichtbar)</option>
+                </select>
+              </label>
+              <label>
+                Zufalls-Seed
+                <input id="fp-seed" type="number" value="20260001" min="1" />
+              </label>
+              <label>
+                Splitscreen-Steuerung Spieler 2
+                <select id="fp-p2-input">
+                  <option value="gamepad">Gamepad + eigener Cursor</option>
+                  <option value="keyboard">Tastatur (IJKL + Enter/U)</option>
+                </select>
+              </label>
+            </div>
+            <p class="hint-text">
+              Hinweis Splitscreen: Browser trennen zwei USB-Maeuse nicht zuverlaessig; Spieler 2 nutzt deshalb
+              Gamepad oder Tastatur mit eigenem sichtbarem Cursor.
+            </p>
+            <button id="btn-launch-custom" class="btn btn-gold">Konfigurierte Partie starten</button>
+          </section>
+
+          <section class="panel-card" id="local-import-card">
+            <h2>Lokale Siedler-2-Dateien importieren (optional)</h2>
+            <p>
+              Waehle deinen lokalen Spielordner oder einzelne Dateien (z. B. <code>.WLD</code>, <code>.RTX</code>,
+              <code>.GER</code>, <code>.LST</code>, <code>.LBM</code>). <strong>Alle Daten bleiben lokal im Browser</strong>
+              und werden niemals uebertragen.
+            </p>
+            <div class="button-row">
+              <label class="btn btn-wood file-btn">
+                Ordner auswaehlen
+                <input id="input-folder" type="file" webkitdirectory directory multiple hidden />
+              </label>
+              <label class="btn btn-iron file-btn">
+                Dateien auswaehlen (Mehrfach)
+                <input id="input-files" type="file" multiple hidden />
+              </label>
+              <button id="btn-clear-local" class="btn btn-danger">Lokale Daten loeschen</button>
+            </div>
+            <div id="import-status" class="status-box" aria-live="polite">
+              Keine lokalen Dateien geladen — eigenstaendige Demo jederzeit bereit.
+            </div>
+            <div id="imported-maps-list" class="mini-list"></div>
+          </section>
+        </div>
+
+        <footer class="start-footer">
+          <span id="wasm-status">Lade Rust/WebAssembly-Engine…</span>
+          <span id="backend-detect-info"></span>
+        </footer>
+      </div>
+    </div>
+
+    <!-- Spielbildschirm (Issues #9, #10, #14, #15, #16, #18, #24, #26) -->
+    <div id="game-screen" class="screen">
+      <header id="hud-topbar">
+        <div class="topbar-group">
+          <button id="btn-back-menu" class="btn-sm">Menue</button>
+          <span id="hud-map-title" class="hud-title">Gruenes Tal</span>
+          <span id="hud-tick-badge" class="badge">Tick 0</span>
+          <span id="hud-balance-badge" class="badge badge-ok" title="Warenerhaltungsinvariante">Bilanz OK</span>
+        </div>
+
+        <div class="topbar-group">
+          <button id="btn-pause" class="btn-sm" title="Pause / Fortsetzen (Leertaste)">Pause</button>
+          <button id="btn-step" class="btn-sm" title="Einzelschritt">+1 Schritt</button>
+          <select id="sel-speed" class="sel-sm" title="Spieltempo">
+            <option value="0.5">0.5×</option>
+            <option value="1" selected>1×</option>
+            <option value="2">2×</option>
+            <option value="4">4×</option>
+          </select>
+          <select id="sel-ui-scale" class="sel-sm" title="Oberflaechen-Skalierung">
+            <option value="1" selected>UI 100 %</option>
+            <option value="1.15">UI 115 %</option>
+            <option value="1.3">UI 130 %</option>
+          </select>
+          <select id="sel-backend" class="sel-sm" title="Grafikpfad">
+            <option value="webgpu">WebGPU</option>
+            <option value="webgl2">WebGL2</option>
+            <option value="canvas2d_hd" selected>HD 2D</option>
+          </select>
+        </div>
+
+        <div class="topbar-group">
+          <button id="btn-toggle-sites" class="btn-sm active" title="Bauhilfe ein/aus (B)">Bauhilfe</button>
+          <button id="btn-win-inventory" class="btn-sm">Bestaende</button>
+          <button id="btn-win-economy" class="btn-sm">Verteilung</button>
+          <button id="btn-win-messages" class="btn-sm">Meldungen (<span id="msg-count">0</span>)</button>
+          <button id="btn-win-saves" class="btn-sm">Speichern</button>
+          <button id="btn-audio-toggle" class="btn-sm" title="Ton ein/aus">Ton: An</button>
+          <input id="audio-volume" type="range" min="0" max="100" value="45" class="vol-slider" title="Lautstaerke" />
+        </div>
+      </header>
+
+      <main id="viewport-container">
+        <div class="viewport-pane" id="pane-0">
+          <canvas id="game-canvas-0"></canvas>
+          <div class="pane-label" id="pane-label-0">Spieler 1</div>
+          <div class="perf-overlay" id="perf-overlay">FPS: -- · Frame: -- ms</div>
+        </div>
+        <div class="viewport-pane hidden" id="pane-1">
+          <canvas id="game-canvas-1"></canvas>
+          <div class="pane-label" id="pane-label-1">Spieler 2 (Gamepad / IJKL)</div>
+        </div>
+
+        <!-- Minikarte unten links -->
+        <aside id="minimap-box" class="hud-widget">
+          <div class="widget-title">Minikarte</div>
+          <canvas id="minimap-canvas" width="180" height="150"></canvas>
+        </aside>
+
+        <!-- Kontext-Bau- & Aktionsmenue rechts -->
+        <aside id="context-panel" class="hud-widget">
+          <div class="widget-title">
+            <span id="ctx-title">Feld auswaehlen</span>
+            <button id="btn-cancel-action" class="btn-xs" title="Aktion abbrechen (Esc)">Esc</button>
+          </div>
+          <div id="ctx-body" class="ctx-body">
+            Klicke ein Kartenfeld an, um Fahnen, Wege oder Gebaeude zu bauen. Rechtsklick/Ziehen verschiebt die Kamera, Mausrad zoomt am Zeiger.
+          </div>
+        </aside>
+
+        <!-- Skalierbare schwebende Fenster (Bestaende, Verteilung, Meldungen, Spielstaende) -->
+        <section id="win-inventory" class="floating-win hidden">
+          <div class="win-header">
+            <span>Bestaende, Berufe &amp; Baustellen</span>
+            <button class="win-close" data-close="win-inventory">×</button>
+          </div>
+          <div id="inventory-content" class="win-body"></div>
+        </section>
+
+        <section id="win-economy" class="floating-win hidden">
+          <div class="win-header">
+            <span>Warenverteilung, Lager &amp; Werkzeugbau</span>
+            <button class="win-close" data-close="win-economy">×</button>
+          </div>
+          <div id="economy-content" class="win-body"></div>
+        </section>
+
+        <section id="win-messages" class="floating-win hidden">
+          <div class="win-header">
+            <span>Meldungen (Klick springt zum Ort)</span>
+            <button class="win-close" data-close="win-messages">×</button>
+          </div>
+          <div id="messages-content" class="win-body"></div>
+        </section>
+
+        <section id="win-saves" class="floating-win hidden">
+          <div class="win-header">
+            <span>Spielstaende sichern &amp; laden</span>
+            <button class="win-close" data-close="win-saves">×</button>
+          </div>
+          <div class="win-body">
+            <div class="button-row">
+              <button id="btn-save-idb" class="btn-sm btn-gold">In Browser sichern (IndexedDB)</button>
+              <button id="btn-load-idb" class="btn-sm">Letzte Sicherung laden</button>
+              <button id="btn-export-save" class="btn-sm">Als Datei exportieren</button>
+              <label class="btn-sm file-btn">
+                Datei importieren
+                <input id="input-import-save" type="file" accept=".json,.s2save.json" hidden />
+              </label>
+            </div>
+            <div id="save-status" class="status-box">Bereit.</div>
+          </div>
+        </section>
+
+        <!-- Sieg-/Niederlage-Banner -->
+        <div id="outcome-banner" class="outcome-banner hidden">
+          <h2 id="outcome-title">Partie beendet</h2>
+          <p id="outcome-reason"></p>
+          <div class="button-row">
+            <button id="btn-outcome-next" class="btn btn-gold hidden">Naechstes Kapitel starten</button>
+            <button id="btn-outcome-menu" class="btn btn-wood">Zurueck zum Menue</button>
+          </div>
+        </div>
+      </main>
+    </div>
+
+    <!-- Karteneditor-Bildschirm (Issue #25) -->
+    <div id="editor-screen" class="screen">
+      <header class="editor-topbar">
+        <button id="btn-editor-back" class="btn-sm">Zurueck</button>
+        <strong>Karteneditor</strong>
+        <select id="ed-brush" class="sel-sm">
+          <option value="meadow">Wiese</option>
+          <option value="water">Wasser</option>
+          <option value="coast">Kueste</option>
+          <option value="mountain">Gebirge</option>
+          <option value="raise">Hoehe +1</option>
+          <option value="lower">Hoehe -1</option>
+          <option value="forest">Wald pflanzen</option>
+          <option value="stone">Felsen setzen</option>
+          <option value="clear">Objekt entfernen</option>
+          <option value="coal">Rohstoff: Kohle</option>
+          <option value="iron">Rohstoff: Eisen</option>
+          <option value="gold">Rohstoff: Gold</option>
+          <option value="harbor">Hafenplatz setzen</option>
+          <option value="start0">Startplatz Spieler 1</option>
+          <option value="start1">Startplatz Spieler 2</option>
+        </select>
+        <select id="ed-radius" class="sel-sm">
+          <option value="0">Radius 1 Feld</option>
+          <option value="1" selected>Radius 2</option>
+          <option value="2">Radius 3</option>
+        </select>
+        <button id="btn-ed-undo" class="btn-sm">Rueckgaengig</button>
+        <button id="btn-ed-redo" class="btn-sm">Wiederholen</button>
+        <button id="btn-ed-validate" class="btn-sm btn-gold">Karte pruefen</button>
+        <button id="btn-ed-testplay" class="btn-sm btn-gold">Testspiel starten</button>
+        <button id="btn-ed-export" class="btn-sm">Exportieren</button>
+        <label class="btn-sm file-btn">
+          Importieren
+          <input id="input-ed-import" type="file" accept=".json,.s2map.json" hidden />
+        </label>
+      </header>
+      <div class="editor-layout">
+        <canvas id="editor-canvas" width="960" height="640"></canvas>
+        <aside class="editor-sidebar">
+          <h3>Pruefbericht &amp; Rohstoffverteilung</h3>
+          <div id="ed-report" class="status-box">Klicke auf die Karte, um zu malen.</div>
+        </aside>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

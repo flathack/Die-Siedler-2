@@ -1,0 +1,21 @@
+[package]
+name = "s2-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WebAssembly-Bruecke fuer Browser-Simulation, lokalen Import, Darstellung und Editor"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+s2-formats = { path = "../s2-formats" }
+s2-inventory = { path = "../s2-inventory" }
+s2-render = { path = "../s2-render" }
+s2-sim = { path = "../s2-sim" }
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen = "0.2"
+
+[lints]
+workspace = true

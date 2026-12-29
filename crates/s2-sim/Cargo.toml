@@ -1,0 +1,14 @@
+[package]
+name = "s2-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministische, grafikunabhaengige Spielsimulation fuer Die Siedler 2 (Rust/WASM)"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
