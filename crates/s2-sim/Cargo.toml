@@ -8,3 +8,4 @@ description = "Deterministic Settlers II world, economy, logistics, military, an
 [dependencies]
 s2-formats = { path = "../s2-formats" }
 serde.workspace = true
+serde_json = "1.0"

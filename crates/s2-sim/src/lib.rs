@@ -7,6 +7,7 @@ pub mod hex;
 pub mod logistics;
 pub mod maritime;
 pub mod military;
+pub mod modes;
 pub mod nation;
 pub mod outdoor;
 pub mod rng;
@@ -41,6 +42,13 @@ pub use military::{
     DuelOutcome, MAX_SOLDIER_RANK, MilitarySliders, MilitaryState, MilitaryStats, PlayerView,
     RUIN_SMOKE_TICKS, RememberedBuilding, Ruin, SOLDIER_RANKS_DE, VisibilityLevel, fire_catapult,
     launch_attack, launch_duel_with_pools, recompute_territory, step_military_tick,
+};
+pub use modes::{
+    AllianceTable, CampaignKind, CampaignProgress, EditorBrush, FreePlayState, GameArchive,
+    GameSpeed, MAX_PLAYERS, MatchConfig, MissionDef, NATIONS, Objective, PlayerSlot,
+    ROMAN_MISSIONS, ReplayEvent, ReplayLog, StartValidation, VictoryCondition, WORLD_MISSIONS,
+    apply_editor_brush, export_world_wld, import_world_wld, objective_met, start_campaign_mission,
+    validate_start, world_to_wld_map,
 };
 pub use nation::NationPalette;
 pub use outdoor::{

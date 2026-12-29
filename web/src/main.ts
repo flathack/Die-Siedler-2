@@ -342,6 +342,64 @@ export interface PostboxMessage {
   y: number;
 }
 
+export interface CampaignSummary {
+  campaigns: Array<{
+    kind: number;
+    name: string;
+    mission_count: number;
+    unlocked_count: number;
+    missions: Array<{
+      chapter: number;
+      title: string;
+      briefing: string;
+      objective: string;
+      unlocked: boolean;
+      completed: boolean;
+    }>;
+  }>;
+  current: {
+    kind: number;
+    chapter: number;
+    title: string;
+    briefing: string;
+    objective: string;
+    objective_met: boolean;
+  } | null;
+}
+
+export interface FreePlaySummary {
+  active?: boolean;
+  players?: Array<{
+    player: number;
+    nation: string;
+    is_ai: boolean;
+    buildings: number;
+    completed_buildings: number;
+  }>;
+  alliances?: Array<{ a: number; b: number }>;
+  speed_label?: string;
+  speed_permille?: number;
+  victory?: string;
+  victory_text?: string;
+  winner?: number | null;
+  tick?: number;
+}
+
+export interface EditorValidation {
+  valid: boolean;
+  errors: string[];
+  hq_count: number;
+  buildable_tiles: number;
+  has_coal: boolean;
+  has_iron: boolean;
+  has_gold: boolean;
+  has_granite: boolean;
+  has_water: boolean;
+  has_fish: boolean;
+  critters: number;
+  hq_nodes: Array<{ player: number; x: number; y: number }>;
+}
+
 export interface S2DebugApi {
   ready: boolean;
   rendererBackend: () => string;
@@ -460,6 +518,39 @@ export interface S2DebugApi {
   demolishFlagAt: (x: number, y: number) => boolean;
   uiHistory: () => HistorySample[];
   postboxMessages: () => PostboxMessage[];
+  campaignSummary: () => CampaignSummary;
+  startCampaignMission: (campaign: number, chapter: number) => boolean;
+  completeCampaignMission: () => boolean;
+  startFreePlay: (configJson: string) => boolean;
+  freePlaySummary: () => FreePlaySummary;
+  setGameSpeed: (speedCode: number) => boolean;
+  gameSpeedPermille: () => number;
+  setAlliance: (a: number, b: number, allied: boolean) => boolean;
+  checkVictory: () => number;
+  saveGame: () => string;
+  loadGame: (json: string) => boolean;
+  startSplitScreen: () => number;
+  splitActive: () => boolean;
+  cameraState2: () => { centerX: number; centerY: number; zoom: number; viewportW: number; viewportH: number };
+  panCamera2: (dx: number, dy: number) => void;
+  pickScreenNode2: (screenX: number, screenY: number) => Uint16Array;
+  placeFlagForPlayer: (player: number, x: number, y: number) => number;
+  splitSummary: () => {
+    active: boolean;
+    p2Actions: number;
+    canvas1: CanvasSampleStats;
+    canvas2: CanvasSampleStats;
+    camera1: { centerX: number; centerY: number; zoom: number };
+    camera2: { centerX: number; centerY: number; zoom: number };
+  };
+  editorBegin: () => boolean;
+  editorActive: () => boolean;
+  editorApplyBrush: (x: number, y: number, brush: number, param: number) => boolean;
+  editorNodeState: (x: number, y: number) => Uint16Array;
+  editorValidate: () => EditorValidation;
+  editorExportWld: (title: string) => Uint8Array;
+  editorImportWld: (bytes: Uint8Array) => string;
+  editorTestPlay: () => boolean;
   sampleCanvasStats: () => CanvasSampleStats;
   buildSampleWld: (title: string, width: number, height: number) => Uint8Array;
   importLocalAssets: (
@@ -486,6 +577,10 @@ async function bootstrap(): Promise<void> {
   const renderer = new WebGl2Renderer(canvas);
   const audio = new SpatialAudioEngine();
   const particles = new ParticleSystem();
+  const canvas2 = document.getElementById("game-canvas-p2") as HTMLCanvasElement | null;
+  const renderer2 = canvas2 ? new WebGl2Renderer(canvas2) : null;
+  let splitMode = false;
+  let splitP2Actions = 0;
   let engine = new WasmGameEngine(64, 64, 0x4c45_5232, 0x5345_5454);
   const assetStore = new LocalGoldAssetStore((name, bytes) =>
     wasm_inspect_asset_bytes(name, bytes)
@@ -609,8 +704,27 @@ async function bootstrap(): Promise<void> {
   };
 
   const syncViewport = () => {
-    const { width, height } = renderer.resizeToDisplaySize();
-    engine.set_viewport(width, height);
+    if (splitMode && renderer2) {
+      const s1 = renderer.resizeToDisplaySize();
+      const s2 = renderer2.resizeToDisplaySize();
+      engine.set_viewport(s1.width, s1.height);
+      engine.set_viewport2(s2.width, s2.height);
+    } else {
+      const { width, height } = renderer.resizeToDisplaySize();
+      engine.set_viewport(width, height);
+    }
+  };
+  const setSplitMode = (on: boolean) => {
+    splitMode = on;
+    const root = document.getElementById("app-root");
+    if (root) root.classList.toggle("split-screen", on);
+    if (on && renderer2) {
+      syncViewport();
+      renderer2.uploadTerrain(engine.terrain_vertices());
+      renderer2.uploadRoads(engine.road_vertices());
+    } else {
+      syncViewport();
+    }
   };
   syncViewport();
   window.addEventListener("resize", syncViewport);
@@ -963,6 +1077,9 @@ async function bootstrap(): Promise<void> {
       lastMouseY = ev.clientY;
       selectedRoadStartFlag = 0;
     } else if (ev.button === 0) {
+      if (engine.editor_active()) {
+        return;
+      }
       const dpr = canvas.width / Math.max(1, canvas.clientWidth);
       const picked = engine.pick_screen_node(ev.offsetX * dpr, ev.offsetY * dpr);
       const existingFlag = engine.flag_id_at(picked[0], picked[1]);
@@ -1011,6 +1128,51 @@ async function bootstrap(): Promise<void> {
     { passive: false }
   );
 
+  if (canvas2) {
+    let isPanning2 = false;
+    let lastX2 = 0;
+    let lastY2 = 0;
+    canvas2.addEventListener("contextmenu", (ev) => ev.preventDefault());
+    canvas2.addEventListener("mousedown", (ev) => {
+      if (ev.button === 2 || ev.button === 1) {
+        isPanning2 = true;
+        lastX2 = ev.clientX;
+        lastY2 = ev.clientY;
+      } else if (ev.button === 0) {
+        const dpr = canvas2.width / Math.max(1, canvas2.clientWidth);
+        const picked = engine.pick_screen_node2(ev.offsetX * dpr, ev.offsetY * dpr);
+        engine.place_flag_for_player(1, picked[0], picked[1]);
+        splitP2Actions++;
+        renderNow(0, performance.now() * 0.001);
+        syncHudText();
+      }
+    });
+    window.addEventListener("mouseup", () => {
+      isPanning2 = false;
+    });
+    canvas2.addEventListener("mousemove", (ev) => {
+      if (!isPanning2) return;
+      const dpr = canvas2.width / Math.max(1, canvas2.clientWidth);
+      const dx = (ev.clientX - lastX2) * dpr;
+      const dy = (ev.clientY - lastY2) * dpr;
+      lastX2 = ev.clientX;
+      lastY2 = ev.clientY;
+      engine.pan_camera2(dx, dy);
+      renderNow(0, performance.now() * 0.001);
+    });
+    canvas2.addEventListener(
+      "wheel",
+      (ev) => {
+        ev.preventDefault();
+        const dpr = canvas2.width / Math.max(1, canvas2.clientWidth);
+        const factor = ev.deltaY < 0 ? 1.12 : 1 / 1.12;
+        engine.zoom_at_cursor2(ev.offsetX * dpr, ev.offsetY * dpr, factor);
+        renderNow(0, performance.now() * 0.001);
+      },
+      { passive: false }
+    );
+  }
+
   const tickMs = engine.sim_tick_ms();
   let accumulatorMs = 0;
   let lastFrameTime = performance.now();
@@ -1025,6 +1187,20 @@ async function bootstrap(): Promise<void> {
     lastParticleStepSec = timeSec;
     void lastParticleStepSec;
     renderer.renderFrame(cam[0], cam[1], cam[2], cam[3], cam[4], entities, timeSec, particleBuf);
+    if (splitMode && renderer2) {
+      renderer2.uploadRoads(engine.road_vertices());
+      const cam2 = engine.camera_state2();
+      renderer2.renderFrame(
+        cam2[0],
+        cam2[1],
+        cam2[2],
+        cam2[3],
+        cam2[4],
+        entities,
+        timeSec,
+        particleBuf
+      );
+    }
   };
 
   // Pre-warm initial chimney smoke & HQ courtyard sparks so boot frame already displays atmosphere!
@@ -1359,6 +1535,118 @@ async function bootstrap(): Promise<void> {
       return title;
     },
     getAssetManifest: () => assetStore.getManifest(),
+    campaignSummary: () => JSON.parse(engine.campaign_summary_json()) as CampaignSummary,
+    startCampaignMission: (campaign: number, chapter: number) => {
+      const ok = engine.start_campaign_mission_cmd(campaign, chapter);
+      if (ok) {
+        setSplitMode(false);
+        renderer.uploadTerrain(engine.terrain_vertices());
+        renderNow(0, performance.now() * 0.001);
+        syncHudText();
+      }
+      return ok;
+    },
+    completeCampaignMission: () => engine.complete_campaign_mission_cmd(),
+    startFreePlay: (configJson: string) => {
+      const ok = engine.start_free_play_cmd(configJson);
+      if (ok) {
+        setSplitMode(false);
+        renderer.uploadTerrain(engine.terrain_vertices());
+        renderNow(0, performance.now() * 0.001);
+        syncHudText();
+      }
+      return ok;
+    },
+    freePlaySummary: () => JSON.parse(engine.free_play_summary_json()) as FreePlaySummary,
+    setGameSpeed: (speedCode: number) => engine.set_game_speed_cmd(speedCode),
+    gameSpeedPermille: () => engine.game_speed_permille(),
+    setAlliance: (a: number, b: number, allied: boolean) => engine.set_alliance_cmd(a, b, allied),
+    checkVictory: () => engine.check_victory_cmd(),
+    saveGame: () => engine.save_game_json(),
+    loadGame: (json: string) => {
+      const ok = engine.load_game_json(json);
+      if (ok) {
+        setSplitMode(false);
+        renderer.uploadTerrain(engine.terrain_vertices());
+        renderNow(0, performance.now() * 0.001);
+        syncHudText();
+      }
+      return ok;
+    },
+    startSplitScreen: () => {
+      const count = engine.start_split_screen_demo();
+      setSplitMode(true);
+      renderer.uploadTerrain(engine.terrain_vertices());
+      renderNow(0, performance.now() * 0.001);
+      syncHudText();
+      return count;
+    },
+    splitActive: () => engine.split_screen_active(),
+    cameraState2: () => {
+      const c = engine.camera_state2();
+      return { centerX: c[0], centerY: c[1], zoom: c[2], viewportW: c[3], viewportH: c[4] };
+    },
+    panCamera2: (dx: number, dy: number) => {
+      engine.pan_camera2(dx, dy);
+      renderNow(0, performance.now() * 0.001);
+    },
+    pickScreenNode2: (screenX: number, screenY: number) =>
+      engine.pick_screen_node2(screenX, screenY),
+    placeFlagForPlayer: (player: number, x: number, y: number) => {
+      const id = engine.place_flag_for_player(player, x, y);
+      renderNow(0, performance.now() * 0.001);
+      syncHudText();
+      return id;
+    },
+    splitSummary: () => {
+      const c1 = engine.camera_state();
+      const c2 = engine.camera_state2();
+      return {
+        active: engine.split_screen_active(),
+        p2Actions: splitP2Actions,
+        canvas1: renderer.sampleCanvasStats(),
+        canvas2: renderer2 ? renderer2.sampleCanvasStats() : renderer.sampleCanvasStats(),
+        camera1: { centerX: c1[0], centerY: c1[1], zoom: c1[2] },
+        camera2: { centerX: c2[0], centerY: c2[1], zoom: c2[2] },
+      };
+    },
+    editorBegin: () => {
+      setSplitMode(false);
+      const ok = engine.editor_begin();
+      renderer.uploadTerrain(engine.terrain_vertices());
+      renderNow(0, performance.now() * 0.001);
+      syncHudText();
+      return ok;
+    },
+    editorActive: () => engine.editor_active(),
+    editorApplyBrush: (x: number, y: number, brush: number, param: number) => {
+      const ok = engine.editor_apply_brush_cmd(x, y, brush, param);
+      if (ok) {
+        renderer.uploadTerrain(engine.terrain_vertices());
+        renderNow(0, performance.now() * 0.001);
+        syncHudText();
+      }
+      return ok;
+    },
+    editorNodeState: (x: number, y: number) => engine.editor_node_state(x, y),
+    editorValidate: () => JSON.parse(engine.editor_validate_json()) as EditorValidation,
+    editorExportWld: (title: string) => engine.editor_export_wld(title),
+    editorImportWld: (bytes: Uint8Array) => {
+      const result = engine.editor_import_wld(bytes, 0x15101996);
+      renderer.uploadTerrain(engine.terrain_vertices());
+      renderNow(0, performance.now() * 0.001);
+      syncHudText();
+      return result;
+    },
+    editorTestPlay: () => {
+      const ok = engine.editor_test_play();
+      if (ok) {
+        renderer.uploadTerrain(engine.terrain_vertices());
+        renderNow(0, performance.now() * 0.001);
+        syncHudText();
+      }
+      return ok;
+    },
   };
 
   createClassicUi();
@@ -1366,7 +1654,7 @@ async function bootstrap(): Promise<void> {
   const frame = (now: number) => {
     const dt = Math.min(now - lastFrameTime, 250);
     lastFrameTime = now;
-    accumulatorMs += dt;
+    accumulatorMs += dt * (engine.game_speed_permille() / 1000);
 
     let stepped = false;
     while (accumulatorMs >= tickMs) {
