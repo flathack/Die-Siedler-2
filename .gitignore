@@ -1,0 +1,34 @@
+# Rust / Cargo
+/target/
+
+# Node / Web / WASM generated output
+/web/node_modules/
+/web/dist/
+/web/src/wasm-pkg/
+/web/test-results/
+/web/playwright-report/
+/web/.playwright/
+
+# OS / Editor
+.DS_Store
+*.swp
+*~
+
+# Strictly block any proprietary Settlers II asset extensions from ever being staged
+*.[wW][lL][dD]
+*.[sS][wW][dD]
+*.[lL][sS][tT]
+*.[bB][oO][bB]
+*.[lL][bB][mM]
+*.[bB][bB][mM]
+*.[dD][aA][tT]
+*.[iI][dD][xX]
+*.[rR][tT][xX]
+*.[gG][eE][rR]
+*.[eE][xX][eE]
+*.[sS][aA][mM]
+*.[sS][nN][gG]
+*.[gG][oO][gG]
+*.[iI][nN][sS]
+*.[sS][mM][kK]
+*.[fF][nN][tT]

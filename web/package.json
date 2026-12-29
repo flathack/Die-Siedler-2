@@ -1,0 +1,18 @@
+{
+  "name": "die-siedler-2-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 5173",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 4173 --strictPort",
+    "test": "sh -c 'if [ -z \"$DISPLAY\" ] && [ -z \"$WAYLAND_DISPLAY\" ] && command -v xvfb-run >/dev/null 2>&1; then exec xvfb-run -a npx playwright test \"$@\"; else exec npx playwright test \"$@\"; fi' --"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.52.0",
+    "@types/node": "^22.13.0",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0"
+  }
+}

@@ -1,0 +1,10 @@
+[package]
+name = "s2-ai"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic computer opponent AI for Settlers II"
+
+[dependencies]
+s2-sim = { path = "../s2-sim" }
+serde.workspace = true

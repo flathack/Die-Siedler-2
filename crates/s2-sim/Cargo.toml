@@ -1,0 +1,9 @@
+[package]
+name = "s2-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic Settlers II world, economy, logistics, military, and campaign simulation"
+
+[dependencies]
+serde.workspace = true

@@ -1,0 +1,54 @@
+name: CI & Zero-Leak Hygiene
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Zero-Leak Hygiene Self-Test & Source Scan
+        run: |
+          chmod +x scripts/hygiene-check.sh scripts/build-web.sh
+          ./scripts/hygiene-check.sh --self-test
+          ./scripts/hygiene-check.sh
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+
+      - name: Install wasm-pack
+        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+
+      - name: Cargo Format & Clippy
+        run: |
+          cargo fmt --check
+          cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Cargo Unit & Determinism Tests
+        run: cargo test --workspace
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Web Dependencies & Browsers
+        run: |
+          npm --prefix web ci
+          npx --prefix web playwright install --with-deps chromium firefox
+
+      - name: Build WASM + Web Bundle & Verify Zero-Leak Dist
+        run: ./scripts/build-web.sh
+
+      - name: Run Playwright E2E Tests (Chromium & Firefox)
+        run: xvfb-run -a npm --prefix web test

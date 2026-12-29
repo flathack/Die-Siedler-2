@@ -1,0 +1,459 @@
+/**
+ * WebGL2 3D Gouraud-shaded triangle terrain and isometric HD sprite renderer.
+ */
+
+const TERRAIN_VS = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in vec3 a_color;
+layout(location = 2) in float a_shade;
+layout(location = 3) in float a_biome;
+layout(location = 4) in float a_water;
+layout(location = 5) in vec2 a_uv;
+
+uniform vec2 u_camCenter;
+uniform float u_camZoom;
+uniform vec2 u_viewport;
+
+out vec3 v_color;
+out float v_shade;
+out float v_biome;
+out float v_water;
+out vec2 v_uv;
+out vec2 v_worldPos;
+
+void main() {
+  vec2 screenPx = (a_pos - u_camCenter) * u_camZoom + u_viewport * 0.5;
+  vec2 ndc = vec2(
+    (screenPx.x / u_viewport.x) * 2.0 - 1.0,
+    1.0 - (screenPx.y / u_viewport.y) * 2.0
+  );
+  gl_Position = vec4(ndc, 0.0, 1.0);
+  v_color = a_color;
+  v_shade = a_shade;
+  v_biome = a_biome;
+  v_water = a_water;
+  v_uv = a_uv;
+  v_worldPos = a_pos;
+}
+`;
+
+const TERRAIN_FS = `#version 300 es
+precision highp float;
+
+in vec3 v_color;
+in float v_shade;
+in float v_biome;
+in float v_water;
+in vec2 v_uv;
+in vec2 v_worldPos;
+
+uniform float u_timeSec;
+
+out vec4 outColor;
+
+float hash21(vec2 p) {
+  p = fract(p * vec2(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+
+float valueNoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  float a = hash21(i);
+  float b = hash21(i + vec2(1.0, 0.0));
+  float c = hash21(i + vec2(0.0, 1.0));
+  float d = hash21(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+void main() {
+  // Procedural HD micro-texture detail (grass blades, rock strata, snow sparkle, sand grain)
+  float n1 = valueNoise(v_worldPos * 0.085);
+  float n2 = valueNoise(v_worldPos * 0.27);
+  float micro = (n1 * 0.65 + n2 * 0.35 - 0.5) * 0.22;
+
+  vec3 col = v_color + vec3(micro * 0.85, micro, micro * 0.65);
+
+  if (v_water > 0.5) {
+    float wave1 = sin(v_worldPos.x * 0.065 + u_timeSec * 2.4) * cos(v_worldPos.y * 0.09 - u_timeSec * 1.8);
+    float wave2 = sin((v_worldPos.x + v_worldPos.y) * 0.12 - u_timeSec * 3.1);
+    float crest = smoothstep(0.55, 0.95, wave1 * 0.6 + wave2 * 0.4);
+    col = v_color + vec3(0.04, 0.08, 0.12) * wave1 + vec3(0.28, 0.34, 0.38) * crest;
+  }
+
+  // Subtle triangle edge relief reminiscent of classic Blue Byte Gouraud facetting
+  float edgeDist = min(min(v_uv.x, 1.0 - v_uv.x), v_uv.y);
+  float facet = 0.97 + 0.03 * smoothstep(0.0, 0.15, edgeDist);
+
+  vec3 lit = clamp(col * v_shade * facet, 0.0, 1.0);
+  outColor = vec4(lit, 1.0);
+}
+`;
+
+const SPRITE_VS = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec2 a_quad;
+layout(location = 1) in vec2 i_worldPos;
+layout(location = 2) in float i_kind;
+layout(location = 3) in float i_variant;
+layout(location = 4) in float i_dir;
+layout(location = 5) in float i_owner;
+layout(location = 6) in float i_scale;
+
+uniform vec2 u_camCenter;
+uniform float u_camZoom;
+uniform vec2 u_viewport;
+
+out vec2 v_local;
+out float v_kind;
+out float v_variant;
+out float v_dir;
+out float v_owner;
+
+void main() {
+  vec2 sizePx = vec2(36.0, 46.0) * i_scale;
+  if (i_kind > 2.5 && i_kind < 3.5) {
+    // Headquarters footprint
+    sizePx = vec2(84.0, 76.0) * i_scale;
+  } else if (i_kind > 3.5) {
+    // Roaming critter footprint
+    sizePx = vec2(18.0, 14.0) * i_scale;
+  }
+
+  // Anchor sprite bottom-center at hex node position
+  vec2 offsetWorld = vec2(a_quad.x * sizePx.x * 0.5, (a_quad.y - 0.85) * sizePx.y * 0.5);
+  vec2 worldPt = i_worldPos + offsetWorld;
+  vec2 screenPx = (worldPt - u_camCenter) * u_camZoom + u_viewport * 0.5;
+  vec2 ndc = vec2(
+    (screenPx.x / u_viewport.x) * 2.0 - 1.0,
+    1.0 - (screenPx.y / u_viewport.y) * 2.0
+  );
+  gl_Position = vec4(ndc, 0.0, 1.0);
+  v_local = a_quad;
+  v_kind = i_kind;
+  v_variant = i_variant;
+  v_dir = i_dir;
+  v_owner = i_owner;
+}
+`;
+
+const SPRITE_FS = `#version 300 es
+precision highp float;
+
+in vec2 v_local;
+in float v_kind;
+in float v_variant;
+in float v_dir;
+in float v_owner;
+
+uniform float u_timeSec;
+
+out vec4 outColor;
+
+void main() {
+  vec2 p = v_local; // [-1..1, -1..1]
+
+  if (v_kind < 1.5) {
+    // Kind 1: Layered isometric conifer/deciduous tree with trunk + ground shadow
+    if (p.y > 0.45 && abs(p.x) < 0.14) {
+      outColor = vec4(0.36, 0.22, 0.11, 1.0);
+      return;
+    }
+    float c1 = length((p - vec2(0.0, 0.15)) * vec2(1.25, 1.45));
+    float c2 = length((p - vec2(0.0, -0.25)) * vec2(1.55, 1.55));
+    float c3 = length((p - vec2(0.0, -0.58)) * vec2(2.1, 1.8));
+    if (c1 < 0.85 || c2 < 0.78 || c3 < 0.68) {
+      float light = clamp(0.75 - p.x * 0.28 - p.y * 0.22, 0.38, 1.2);
+      vec3 foliage = mix(vec3(0.13, 0.38, 0.14), vec3(0.24, 0.54, 0.19), fract(v_variant * 0.37));
+      outColor = vec4(foliage * light, 1.0);
+      return;
+    }
+    discard;
+  }
+
+  if (v_kind < 2.5) {
+    // Kind 2: Waving Settlers II road/HQ flag on wooden pole
+    if (abs(p.x + 0.12) < 0.055 && p.y > -0.75 && p.y < 0.92) {
+      outColor = vec4(0.58, 0.42, 0.22, 1.0);
+      return;
+    }
+    float wave = sin(u_timeSec * 6.5 + p.x * 5.0) * 0.07;
+    if (p.x >= -0.07 && p.x <= 0.68 && p.y >= -0.72 + wave && p.y <= -0.18 + wave) {
+      vec3 cloth = vec3(0.82, 0.18, 0.16);
+      float sheen = 0.88 + 0.18 * sin(p.x * 8.0 - u_timeSec * 6.5);
+      outColor = vec4(cloth * sheen, 1.0);
+      return;
+    }
+    discard;
+  }
+
+  if (v_kind < 3.5) {
+    // Kind 3: Isometric Castle / Headquarters (stone base, timbered keep, shingled gable roof & banner)
+    // Isometric stone keep body
+    if (abs(p.x) < 0.72 && p.y > -0.05 && p.y < 0.82) {
+      float courses = step(0.15, fract(p.y * 9.0)) * 0.08;
+      float sideShade = p.x < 0.0 ? 1.06 : 0.82;
+      vec3 stone = vec3(0.68, 0.65, 0.59) * sideShade + courses;
+      // Timber framing / arched gate
+      if (abs(p.x) < 0.16 && p.y > 0.35) {
+        stone = vec3(0.28, 0.18, 0.10);
+      }
+      outColor = vec4(stone, 1.0);
+      return;
+    }
+    // Pitched red-tile (Roman) or slate-timber (Viking) roof
+    float roofHalfW = 0.82 * ((p.y + 0.78) / 0.75);
+    if (p.y >= -0.78 && p.y <= -0.03 && abs(p.x) <= roofHalfW) {
+      vec3 roofBase = v_owner < 0.5 ? vec3(0.72, 0.25, 0.16) : vec3(0.27, 0.39, 0.52);
+      float shingle = 0.92 + 0.10 * sin(p.y * 38.0 + p.x * 12.0);
+      float slopeLight = p.x < 0.0 ? 1.1 : 0.85;
+      outColor = vec4(roofBase * shingle * slopeLight, 1.0);
+      return;
+    }
+    discard;
+  }
+
+  // Kind 4: Animated wild forest critter (deer / rabbit silhouette)
+  float body = length((p - vec2(0.0, 0.15)) * vec2(1.15, 1.8));
+  float head = length((p - vec2(0.38, -0.18)) * vec2(1.9, 1.9));
+  if (body < 0.72 || head < 0.52) {
+    vec3 fur = v_variant < 0.5 ? vec3(0.66, 0.46, 0.26) : vec3(0.78, 0.74, 0.68);
+    outColor = vec4(fur * (0.92 - p.y * 0.18), 1.0);
+    return;
+  }
+  discard;
+}
+`;
+
+export interface CanvasSampleStats {
+  width: number;
+  height: number;
+  nonBlackRatio: number;
+  distinctBuckets: number;
+}
+
+export class WebGl2Renderer {
+  private readonly gl: WebGL2RenderingContext;
+  private readonly terrainProg: WebGLProgram;
+  private readonly spriteProg: WebGLProgram;
+
+  private readonly terrainVao: WebGLVertexArrayObject;
+  private readonly terrainVbo: WebGLBuffer;
+  private terrainVertexCount = 0;
+
+  private readonly spriteVao: WebGLVertexArrayObject;
+  private readonly spriteQuadVbo: WebGLBuffer;
+  private readonly spriteInstVbo: WebGLBuffer;
+
+  constructor(private readonly canvas: HTMLCanvasElement) {
+    const gl = canvas.getContext("webgl2", {
+      antialias: true,
+      alpha: false,
+      preserveDrawingBuffer: true,
+    });
+    if (!gl) {
+      throw new Error("WebGL2 context unavailable");
+    }
+    this.gl = gl;
+    this.terrainProg = compileProgram(gl, TERRAIN_VS, TERRAIN_FS);
+    this.spriteProg = compileProgram(gl, SPRITE_VS, SPRITE_FS);
+
+    // Terrain VAO: 10 floats per vertex (40 bytes stride)
+    const tVao = gl.createVertexArray()!;
+    const tVbo = gl.createBuffer()!;
+    gl.bindVertexArray(tVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, tVbo);
+    const stride = 10 * 4;
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, stride, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, stride, 2 * 4);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 1, gl.FLOAT, false, stride, 5 * 4);
+    gl.enableVertexAttribArray(3);
+    gl.vertexAttribPointer(3, 1, gl.FLOAT, false, stride, 6 * 4);
+    gl.enableVertexAttribArray(4);
+    gl.vertexAttribPointer(4, 1, gl.FLOAT, false, stride, 7 * 4);
+    gl.enableVertexAttribArray(5);
+    gl.vertexAttribPointer(5, 2, gl.FLOAT, false, stride, 8 * 4);
+    gl.bindVertexArray(null);
+
+    this.terrainVao = tVao;
+    this.terrainVbo = tVbo;
+
+    // Sprite instanced VAO
+    const sVao = gl.createVertexArray()!;
+    const sQuad = gl.createBuffer()!;
+    const sInst = gl.createBuffer()!;
+    gl.bindVertexArray(sVao);
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, sQuad);
+    gl.bufferData(
+      gl.ARRAY_BUFFER,
+      new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]),
+      gl.STATIC_DRAW
+    );
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, sInst);
+    const instStride = 7 * 4;
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 2, gl.FLOAT, false, instStride, 0);
+    gl.vertexAttribDivisor(1, 1);
+
+    for (let i = 0; i < 5; i++) {
+      const loc = 2 + i;
+      gl.enableVertexAttribArray(loc);
+      gl.vertexAttribPointer(loc, 1, gl.FLOAT, false, instStride, (2 + i) * 4);
+      gl.vertexAttribDivisor(loc, 1);
+    }
+
+    gl.bindVertexArray(null);
+    this.spriteVao = sVao;
+    this.spriteQuadVbo = sQuad;
+    this.spriteInstVbo = sInst;
+  }
+
+  public backendName(): string {
+    return "webgl2";
+  }
+
+  public resizeToDisplaySize(): { width: number; height: number } {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(1, Math.floor(this.canvas.clientWidth * dpr));
+    const h = Math.max(1, Math.floor(this.canvas.clientHeight * dpr));
+    if (this.canvas.width !== w || this.canvas.height !== h) {
+      this.canvas.width = w;
+      this.canvas.height = h;
+    }
+    this.gl.viewport(0, 0, w, h);
+    return { width: w, height: h };
+  }
+
+  public uploadTerrain(vertices: Float32Array): void {
+    const gl = this.gl;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.terrainVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
+    this.terrainVertexCount = Math.floor(vertices.length / 10);
+  }
+
+  public renderFrame(
+    camCenterX: number,
+    camCenterY: number,
+    camZoom: number,
+    viewportW: number,
+    viewportH: number,
+    entities: Float32Array,
+    timeSec: number
+  ): void {
+    const gl = this.gl;
+    gl.clearColor(0.05, 0.16, 0.31, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+
+    // 1. Draw Gouraud terrain mesh
+    if (this.terrainVertexCount > 0) {
+      gl.useProgram(this.terrainProg);
+      gl.uniform2f(gl.getUniformLocation(this.terrainProg, "u_camCenter"), camCenterX, camCenterY);
+      gl.uniform1f(gl.getUniformLocation(this.terrainProg, "u_camZoom"), camZoom);
+      gl.uniform2f(gl.getUniformLocation(this.terrainProg, "u_viewport"), viewportW, viewportH);
+      gl.uniform1f(gl.getUniformLocation(this.terrainProg, "u_timeSec"), timeSec);
+
+      gl.bindVertexArray(this.terrainVao);
+      gl.drawArrays(gl.TRIANGLES, 0, this.terrainVertexCount);
+    }
+
+    // 2. Draw sub-tick interpolated isometric sprite instances
+    const instanceCount = Math.floor(entities.length / 7);
+    if (instanceCount > 0) {
+      gl.useProgram(this.spriteProg);
+      gl.uniform2f(gl.getUniformLocation(this.spriteProg, "u_camCenter"), camCenterX, camCenterY);
+      gl.uniform1f(gl.getUniformLocation(this.spriteProg, "u_camZoom"), camZoom);
+      gl.uniform2f(gl.getUniformLocation(this.spriteProg, "u_viewport"), viewportW, viewportH);
+      gl.uniform1f(gl.getUniformLocation(this.spriteProg, "u_timeSec"), timeSec);
+
+      gl.bindVertexArray(this.spriteVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.spriteInstVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, entities, gl.DYNAMIC_DRAW);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, instanceCount);
+    }
+
+    gl.bindVertexArray(null);
+  }
+
+  public sampleCanvasStats(): CanvasSampleStats {
+    const gl = this.gl;
+    const w = this.canvas.width;
+    const h = this.canvas.height;
+    const sampleW = Math.min(64, w);
+    const sampleH = Math.min(64, h);
+    const x0 = Math.floor((w - sampleW) * 0.5);
+    const y0 = Math.floor((h - sampleH) * 0.5);
+    const pixels = new Uint8Array(sampleW * sampleH * 4);
+    gl.readPixels(x0, y0, sampleW, sampleH, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+
+    let nonBlack = 0;
+    const buckets = new Set<number>();
+    const total = sampleW * sampleH;
+    for (let i = 0; i < pixels.length; i += 4) {
+      const r = pixels[i];
+      const g = pixels[i + 1];
+      const b = pixels[i + 2];
+      if (r + g + b > 15) {
+        nonBlack++;
+      }
+      const bucket = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4);
+      buckets.add(bucket);
+    }
+
+    return {
+      width: w,
+      height: h,
+      nonBlackRatio: total > 0 ? nonBlack / total : 0,
+      distinctBuckets: buckets.size,
+    };
+  }
+
+  public dispose(): void {
+    const gl = this.gl;
+    gl.deleteBuffer(this.terrainVbo);
+    gl.deleteBuffer(this.spriteQuadVbo);
+    gl.deleteBuffer(this.spriteInstVbo);
+    gl.deleteVertexArray(this.terrainVao);
+    gl.deleteVertexArray(this.spriteVao);
+    gl.deleteProgram(this.terrainProg);
+    gl.deleteProgram(this.spriteProg);
+  }
+}
+
+function compileProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string): WebGLProgram {
+  const vs = compileShader(gl, gl.VERTEX_SHADER, vsSrc);
+  const fs = compileShader(gl, gl.FRAGMENT_SHADER, fsSrc);
+  const prog = gl.createProgram()!;
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    const info = gl.getProgramInfoLog(prog);
+    throw new Error(`WebGL2 program link error: ${info}`);
+  }
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
+  return prog;
+}
+
+function compileShader(gl: WebGL2RenderingContext, type: number, src: string): WebGLShader {
+  const sh = gl.createShader(type)!;
+  gl.shaderSource(sh, src);
+  gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+    const info = gl.getShaderInfoLog(sh);
+    throw new Error(`WebGL2 shader compile error: ${info}`);
+  }
+  return sh;
+}

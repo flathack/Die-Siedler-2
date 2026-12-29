@@ -1,0 +1,10 @@
+[package]
+name = "s2-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "3D Gouraud triangle terrain mesh generator, camera/picking, and sub-tick interpolation"
+
+[dependencies]
+s2-sim = { path = "../s2-sim" }
+serde.workspace = true

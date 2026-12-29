@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="de">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Die Siedler II – Veni, Vidi, Vici (HD Remake)</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <div id="app-root">
+      <canvas id="game-canvas"></canvas>
+      <header id="top-hud" class="s2-stone-bar">
+        <div class="hud-brand">DIE SIEDLER II · HD REMAKE</div>
+        <div class="hud-stats">
+          <span id="hud-mode" data-testid="hud-mode">Standalone HD</span>
+          <span id="hud-tick" data-testid="hud-tick">Tick: 0</span>
+          <span id="hud-flags" data-testid="hud-flags">Fahnen: 2</span>
+          <span id="hud-cursor" data-testid="hud-cursor">Knoten: (0, 0) · Höhe 0</span>
+          <span id="hud-hash" data-testid="hud-hash">Hash: ----------------</span>
+        </div>
+      </header>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

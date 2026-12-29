@@ -1,0 +1,16 @@
+[package]
+name = "s2-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lean wasm-bindgen bridge connecting s2-formats, s2-sim, s2-ai, and s2-render to the browser"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+s2-sim = { path = "../s2-sim" }
+s2-ai = { path = "../s2-ai" }
+s2-render = { path = "../s2-render" }
+wasm-bindgen.workspace = true
+js-sys.workspace = true
