@@ -110,8 +110,9 @@
             <h2>Lokale Siedler-2-Dateien importieren (optional)</h2>
             <p>
               Waehle deinen lokalen Spielordner oder einzelne Dateien (z. B. <code>.WLD</code>, <code>.RTX</code>,
-              <code>.GER</code>, <code>.LST</code>, <code>.LBM</code>). <strong>Alle Daten bleiben lokal im Browser</strong>
-              und werden niemals uebertragen.
+              <code>.GER</code>, <code>.LST</code>, <code>.BOB</code>, <code>.LBM</code>/<code>.BBM</code>,
+              <code>.IDX</code>/<code>.DAT</code>, <code>SOUND.LST</code>).
+              <strong>Alle Daten bleiben lokal im Browser</strong> und werden niemals uebertragen.
             </p>
             <div class="button-row">
               <label class="btn btn-wood file-btn">
@@ -122,12 +123,78 @@
                 Dateien auswaehlen (Mehrfach)
                 <input id="input-files" type="file" multiple hidden />
               </label>
+              <button id="btn-toggle-inspector" class="btn btn-wood">Asset-Inspektor</button>
               <button id="btn-clear-local" class="btn btn-danger">Lokale Daten loeschen</button>
             </div>
             <div id="import-status" class="status-box" aria-live="polite">
               Keine lokalen Dateien geladen — eigenstaendige Demo jederzeit bereit.
             </div>
             <div id="imported-maps-list" class="mini-list"></div>
+          </section>
+
+          <section class="panel-card primary-card hidden" id="asset-inspector-card">
+            <div class="inspector-header">
+              <div>
+                <h2>Lokaler Asset-Inspektor (LBM/BBM, LST, BOB, IDX/DAT, SOUND.LST)</h2>
+                <p class="hint-text">
+                  100 % lokale WebAssembly-Dekodierung im Browser · 0 Bytes verlassen das Geraet.
+                </p>
+              </div>
+              <span class="badge badge-ok" id="inspector-privacy-badge">100 % Lokal · 0 Bytes Netz</span>
+            </div>
+            <div class="inspector-toolbar">
+              <label>
+                Lokale Datei
+                <select id="inspector-file-select">
+                  <option value="">Keine lokale Asset-Datei geladen</option>
+                </select>
+              </label>
+              <label>
+                Palette (.BBM/.LBM)
+                <select id="inspector-palette-select">
+                  <option value="">Standard-Fallback-Palette</option>
+                </select>
+              </label>
+              <label>
+                Spielerfarbe
+                <select id="inspector-player-color">
+                  <option value="blue" selected>Blau</option>
+                  <option value="red">Rot</option>
+                  <option value="yellow">Gelb</option>
+                  <option value="green">Gruen</option>
+                  <option value="purple">Violett</option>
+                  <option value="orange">Orange</option>
+                </select>
+              </label>
+              <label>
+                Zoom
+                <select id="inspector-zoom">
+                  <option value="1">1×</option>
+                  <option value="2" selected>2×</option>
+                  <option value="3">3×</option>
+                  <option value="4">4×</option>
+                </select>
+              </label>
+              <label class="inspector-check">
+                <input id="inspector-show-anchor" type="checkbox" checked />
+                Ankerpunkt (nx, ny)
+              </label>
+              <button id="btn-inspector-decode" class="btn-sm btn-gold">Vorschau aktualisieren</button>
+            </div>
+            <div id="inspector-summary" class="status-box">
+              Waehle lokale Siedler-2-Dateien aus, um dekodierte RGBA-Grafiken, Schriftarten, BOB-Animationen oder Audiospuren lokal anzuzeigen.
+            </div>
+            <div id="inspector-gallery" class="inspector-gallery"></div>
+            <div id="inspector-audio-section" class="inspector-audio-grid hidden">
+              <div class="inspector-audio-col">
+                <h3>PCM-Samples (<span id="inspector-pcm-count">0</span>)</h3>
+                <div id="inspector-pcm-list" class="mini-list"></div>
+              </div>
+              <div class="inspector-audio-col">
+                <h3>XMIDI / MIDI-Sequenzen (<span id="inspector-xmidi-count">0</span>)</h3>
+                <div id="inspector-xmidi-list" class="mini-list"></div>
+              </div>
+            </div>
           </section>
         </div>
 

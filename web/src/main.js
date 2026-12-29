@@ -3,6 +3,8 @@ import initWasm, {
   WasmGame,
   analyze_local_files_json,
   builtin_campaign_json,
+  decode_local_asset_preview,
+  extract_local_sound_wav,
   hd_asset_audit_json,
   inspect_local_file,
   run_determinism_check,
@@ -64,13 +66,24 @@ const app = {
   lastMessageCount: 0,
 };
 
-// Export fuer automatisierte Browser-Tests (Issue #4, #5, #14, #27)
+// Export fuer automatisierte Browser-Tests (Issue #4, #5, #14, #27, #29)
 window.__S2_APP__ = {
   runDeterminismCheck: (seed, steps) => run_determinism_check(BigInt(seed), steps),
   hdAssetAudit: () => JSON.parse(hd_asset_audit_json()),
   getGame: () => app.game,
   getHud: (viewer = 0) => (app.game ? JSON.parse(app.game.hud_snapshot_json(viewer)) : null),
   getImportedCount: () => app.importedFiles.size,
+  decodeLocalAssetPreview: (filename, bytes, paletteBytes = null, datBytes = null, playerColor = "blue", maxPreviews = 32) =>
+    JSON.parse(
+      decode_local_asset_preview(
+        filename,
+        bytes,
+        paletteBytes ?? undefined,
+        datBytes ?? undefined,
+        playerColor,
+        maxPreviews
+      )
+    ),
   startDemo: () => launchDemo(),
 };
 
@@ -174,6 +187,19 @@ function bindStartEvents() {
 
   document.getElementById("input-folder").addEventListener("change", handleFileInput);
   document.getElementById("input-files").addEventListener("change", handleFileInput);
+  document.getElementById("btn-toggle-inspector").addEventListener("click", () => {
+    const card = document.getElementById("asset-inspector-card");
+    card.classList.toggle("hidden");
+    if (!card.classList.contains("hidden")) {
+      renderLocalAssetInspector();
+    }
+  });
+  document.getElementById("btn-inspector-decode").addEventListener("click", renderLocalAssetInspector);
+  document.getElementById("inspector-file-select").addEventListener("change", renderLocalAssetInspector);
+  document.getElementById("inspector-palette-select").addEventListener("change", renderLocalAssetInspector);
+  document.getElementById("inspector-player-color").addEventListener("change", renderLocalAssetInspector);
+  document.getElementById("inspector-zoom").addEventListener("change", renderLocalAssetInspector);
+  document.getElementById("inspector-show-anchor").addEventListener("change", renderLocalAssetInspector);
   document.getElementById("btn-clear-local").addEventListener("click", async () => {
     app.importedFiles.clear();
     try {
@@ -212,11 +238,13 @@ async function processLocalImport(files) {
       header_bytes: Array.from(headBuf),
     });
 
-    if (/\.(WLD|SWD|RTX|GER)$/i.test(canonical)) {
+    if (/\.(WLD|SWD|RTX|GER|ENG|LBM|BBM|LST|BOB|IDX|DAT|FNT)$/i.test(canonical)) {
       const fullBytes = new Uint8Array(await file.arrayBuffer());
       const entry = { relativePath: rawRel, canonicalPath: canonical, bytes: fullBytes };
       app.importedFiles.set(canonical, entry);
-      toCache.push(entry);
+      if (/\.(WLD|SWD|RTX|GER|BBM)$/i.test(canonical) && fullBytes.byteLength <= 4 * 1024 * 1024) {
+        toCache.push(entry);
+      }
     }
   }
 
@@ -281,6 +309,277 @@ function refreshImportedUi(message) {
     });
     row.appendChild(btn);
     listEl.appendChild(row);
+  }
+
+  refreshInspectorSelectors();
+}
+
+function decodeBase64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8ClampedArray(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+function findMatchingDatEntry(idxCanonicalPath) {
+  const datPath = idxCanonicalPath.replace(/\.IDX$/i, ".DAT");
+  if (app.importedFiles.has(datPath)) {
+    return app.importedFiles.get(datPath);
+  }
+  const baseName = datPath.split("/").pop();
+  for (const entry of app.importedFiles.values()) {
+    if (entry.canonicalPath.endsWith(`/${baseName}`) || entry.canonicalPath === baseName) {
+      return entry;
+    }
+  }
+  return null;
+}
+
+function refreshInspectorSelectors() {
+  const fileSel = document.getElementById("inspector-file-select");
+  const palSel = document.getElementById("inspector-palette-select");
+  const card = document.getElementById("asset-inspector-card");
+  if (!fileSel || !palSel || !card) return;
+
+  const prevFile = fileSel.value;
+  const prevPal = palSel.value;
+
+  const assets = Array.from(app.importedFiles.values()).filter((e) =>
+    /\.(LBM|BBM|LST|BOB|IDX|FNT)$/i.test(e.canonicalPath)
+  );
+  const palettes = Array.from(app.importedFiles.values()).filter((e) =>
+    /\.(BBM|LBM)$/i.test(e.canonicalPath)
+  );
+
+  fileSel.innerHTML = "";
+  if (assets.length === 0) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "Keine lokale Asset-Datei geladen";
+    fileSel.appendChild(opt);
+  } else {
+    for (const a of assets) {
+      const opt = document.createElement("option");
+      opt.value = a.canonicalPath;
+      opt.textContent = a.relativePath;
+      fileSel.appendChild(opt);
+    }
+    if (assets.some((a) => a.canonicalPath === prevFile)) {
+      fileSel.value = prevFile;
+    } else {
+      fileSel.value = assets[0].canonicalPath;
+    }
+  }
+
+  palSel.innerHTML = '<option value="">Standard-Fallback-Palette</option>';
+  for (const p of palettes) {
+    const opt = document.createElement("option");
+    opt.value = p.canonicalPath;
+    opt.textContent = p.relativePath;
+    palSel.appendChild(opt);
+  }
+  if (palettes.some((p) => p.canonicalPath === prevPal)) {
+    palSel.value = prevPal;
+  } else {
+    const preferred = palettes.find((p) => /PAL5\.BBM$/i.test(p.canonicalPath)) || palettes.find((p) => /\.BBM$/i.test(p.canonicalPath));
+    if (preferred) {
+      palSel.value = preferred.canonicalPath;
+    }
+  }
+
+  if (assets.length > 0) {
+    card.classList.remove("hidden");
+    renderLocalAssetInspector();
+  } else {
+    document.getElementById("inspector-gallery").innerHTML = "";
+    document.getElementById("inspector-audio-section").classList.add("hidden");
+    document.getElementById("inspector-summary").textContent =
+      "Waehle lokale Siedler-2-Dateien aus, um dekodierte RGBA-Grafiken, Schriftarten, BOB-Animationen oder Audiospuren lokal anzuzeigen.";
+  }
+}
+
+function drawWaveformCanvas(canvas, bins) {
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (!bins || bins.length === 0) return;
+  ctx.fillStyle = "#f2c45a";
+  const barW = canvas.width / bins.length;
+  for (let i = 0; i < bins.length; i++) {
+    const h = Math.max(1, (bins[i] / 100) * (canvas.height - 2));
+    const y = (canvas.height - h) / 2;
+    ctx.fillRect(i * barW, y, Math.max(1, barW - 0.5), h);
+  }
+}
+
+async function playLocalPcmTrack(archiveBytes, entryIndex, statusEl) {
+  try {
+    app.audio.unlockOnUserGesture();
+    const wavBytes = extract_local_sound_wav(archiveBytes, entryIndex);
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) {
+      statusEl.textContent = "WebAudio wird von diesem Browser nicht unterstuetzt.";
+      return;
+    }
+    const ctx = app.audio.ctx || new AudioCtx();
+    app.audio.ctx = ctx;
+    if (ctx.state === "suspended") {
+      await ctx.resume();
+    }
+    const bufCopy = wavBytes.buffer.slice(wavBytes.byteOffset, wavBytes.byteOffset + wavBytes.byteLength);
+    const audioBuf = await ctx.decodeAudioData(bufCopy);
+    const src = ctx.createBufferSource();
+    src.buffer = audioBuf;
+    src.connect(ctx.destination);
+    src.start();
+  } catch (e) {
+    statusEl.textContent = `Lokale Audio-Wiedergabe fehlgeschlagen: ${e}`;
+  }
+}
+
+function renderLocalAssetInspector() {
+  const fileSel = document.getElementById("inspector-file-select");
+  const palSel = document.getElementById("inspector-palette-select");
+  const colorSel = document.getElementById("inspector-player-color");
+  const zoomSel = document.getElementById("inspector-zoom");
+  const showAnchor = document.getElementById("inspector-show-anchor").checked;
+  const summaryEl = document.getElementById("inspector-summary");
+  const galleryEl = document.getElementById("inspector-gallery");
+  const audioSection = document.getElementById("inspector-audio-section");
+  const pcmList = document.getElementById("inspector-pcm-list");
+  const xmidiList = document.getElementById("inspector-xmidi-list");
+
+  galleryEl.innerHTML = "";
+  pcmList.innerHTML = "";
+  xmidiList.innerHTML = "";
+  audioSection.classList.add("hidden");
+
+  const key = fileSel.value;
+  const entry = key ? app.importedFiles.get(key) : null;
+  if (!entry) {
+    summaryEl.textContent =
+      "Noch keine lokale Asset-Datei ausgewaehlt (unterstuetzt: .LBM, .BBM, .LST, .BOB, .IDX+.DAT, SOUND.LST, .FNT).";
+    return;
+  }
+
+  const palEntry = palSel.value ? app.importedFiles.get(palSel.value) : null;
+  const datEntry = /\.IDX$/i.test(entry.canonicalPath) ? findMatchingDatEntry(entry.canonicalPath) : null;
+  const zoom = Number(zoomSel.value || 2);
+
+  let decoded;
+  try {
+    decoded = JSON.parse(
+      decode_local_asset_preview(
+        entry.relativePath,
+        entry.bytes,
+        palEntry ? palEntry.bytes : undefined,
+        datEntry ? datEntry.bytes : undefined,
+        colorSel.value || "blue",
+        64
+      )
+    );
+  } catch (e) {
+    summaryEl.textContent = `Dekodierungsfehler fuer '${entry.relativePath}': ${e}`;
+    return;
+  }
+
+  const summaryLines = [`${decoded.format} · ${decoded.filename}`, decoded.summary];
+  if (decoded.warnings && decoded.warnings.length > 0) {
+    summaryLines.push(`Hinweise: ${decoded.warnings.slice(0, 3).join(" | ")}`);
+  }
+  summaryEl.textContent = summaryLines.join("\n");
+
+  for (const tile of decoded.images || []) {
+    const card = document.createElement("div");
+    card.className = "inspector-tile";
+
+    const wrap = document.createElement("div");
+    wrap.className = "inspector-canvas-wrap";
+
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, tile.width * zoom);
+    canvas.height = Math.max(1, tile.height * zoom);
+    canvas.dataset.assetKind = tile.kind;
+
+    const rgba = decodeBase64ToBytes(tile.rgba_base64);
+    const offscreen = document.createElement("canvas");
+    offscreen.width = tile.width;
+    offscreen.height = tile.height;
+    const offCtx = offscreen.getContext("2d");
+    offCtx.putImageData(new ImageData(rgba, tile.width, tile.height), 0, 0);
+
+    const ctx = canvas.getContext("2d");
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(offscreen, 0, 0, canvas.width, canvas.height);
+
+    if (showAnchor && (tile.nx !== 0 || tile.ny !== 0)) {
+      const ax = tile.nx * zoom;
+      const ay = tile.ny * zoom;
+      ctx.strokeStyle = "rgba(255, 80, 80, 0.9)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(ax - 4, ay);
+      ctx.lineTo(ax + 4, ay);
+      ctx.moveTo(ax, ay - 4);
+      ctx.lineTo(ax, ay + 4);
+      ctx.stroke();
+    }
+
+    wrap.appendChild(canvas);
+    card.appendChild(wrap);
+
+    const title = document.createElement("div");
+    title.className = "inspector-tile-title";
+    title.textContent = tile.label;
+    card.appendChild(title);
+
+    const meta = document.createElement("div");
+    meta.className = "inspector-tile-meta";
+    meta.textContent = tile.details;
+    card.appendChild(meta);
+
+    galleryEl.appendChild(card);
+  }
+
+  const pcmSamples = decoded.pcm_samples || [];
+  const xmidiSeqs = decoded.xmidi_sequences || [];
+  if (pcmSamples.length > 0 || xmidiSeqs.length > 0) {
+    audioSection.classList.remove("hidden");
+    document.getElementById("inspector-pcm-count").textContent = String(pcmSamples.length);
+    document.getElementById("inspector-xmidi-count").textContent = String(xmidiSeqs.length);
+
+    for (const tr of pcmSamples) {
+      const row = document.createElement("div");
+      row.className = "audio-track-row";
+
+      const info = document.createElement("span");
+      info.textContent = `#${tr.index} · ${tr.format} · ${tr.sample_rate_hz || 11025} Hz · ${tr.duration_ms ?? 0} ms`;
+      row.appendChild(info);
+
+      const wf = document.createElement("canvas");
+      wf.className = "audio-waveform";
+      wf.width = 96;
+      wf.height = 24;
+      drawWaveformCanvas(wf, tr.waveform_preview);
+      row.appendChild(wf);
+
+      if (tr.playable_wav) {
+        const playBtn = document.createElement("button");
+        playBtn.className = "btn-xs btn-gold";
+        playBtn.textContent = "Abspielen";
+        playBtn.addEventListener("click", () => playLocalPcmTrack(entry.bytes, tr.index, summaryEl));
+        row.appendChild(playBtn);
+      }
+      pcmList.appendChild(row);
+    }
+
+    for (const tr of xmidiSeqs) {
+      const row = document.createElement("div");
+      row.className = "audio-track-row";
+      row.textContent = `#${tr.index} · ${tr.format} · ${tr.midi_track_count ?? 1} Spur(en) · ${tr.size_bytes} Bytes`;
+      xmidiList.appendChild(row);
+    }
   }
 }
 

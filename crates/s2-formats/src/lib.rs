@@ -1,8 +1,37 @@
-//! Sichere, speicherbegrenzte Parser fuer Siedler-2-Dateiformate (Issues #6, #7, #23).
+//! Sichere, speicherbegrenzte Parser & Dekoder fuer Siedler-2-Dateiformate (Issues #6, #7, #23, #29).
 //!
 //! Alle Parser arbeiten ausschliesslich auf `&[u8]`, erzwingen harte Speichergrenzen,
 //! vermeiden Panics/Endlosschleifen bei beschaedigten Dateien und liefern nachvollziehbare
-//! Pruefberichte fuer bekannte und noch offene Bereiche.
+//! Pruefberichte sowie fertig dekodierte RGBA-Bilder, Schriftarten, Animationen und Audiospuren.
+
+pub mod audio;
+pub mod bitmap;
+pub mod bob;
+pub mod iff;
+pub mod palette;
+
+pub use audio::{
+    AudioFormatKind, DecodedAudioTrack, DecodedSoundArchive, MAX_SINGLE_SOUND_BYTES,
+    MAX_SOUND_ENTRIES, MAX_TOTAL_AUDIO_BYTES, decode_audio_payload, decode_sound_lst,
+    wrap_pcm_u8_as_wav,
+};
+pub use bitmap::{
+    DecodedArchive, DecodedArchiveEntry, DecodedArchivePayload, DecodedFont, DecodedFontGlyph,
+    MAX_FONT_GLYPHS, decode_bitmap_player, decode_bitmap_raw, decode_bitmap_rle,
+    decode_bitmap_shadow, decode_bob_type_item, decode_font, decode_idx_dat, decode_lst,
+    decode_palette_item,
+};
+pub use bob::{
+    BOB_BODY_FRAME_COUNT, BOB_BODY_WIDTH, BobNamedAnimationFrame, BobSpriteFrame,
+    CARRIER_WARE_GROUPS, DIRECTION_NAMES, DecodedBoatArchive, DecodedBoatFrame, DecodedBobArchive,
+    JOBS_ROLE_GROUPS, MAX_BOB_LINKS, MAX_BOB_OVERLAYS, compose_bob_frame, decode_boat_lst,
+    decode_bob,
+};
+pub use iff::{DecodedIffImage, IffDecodeOptions, decode_iff_lbm, decompress_byterun1_row};
+pub use palette::{
+    DecodedRgbaImage, MAX_IMAGE_DIM, MAX_IMAGE_PIXELS, PlayerColorPreset,
+    default_s2_fallback_palette, lookup_palette_rgb, render_palette_swatch,
+};
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -689,6 +718,22 @@ pub fn inspect_lst(data: &[u8]) -> Result<LstArchiveSummary, FormatError> {
                         pos += len;
                         Ok(("grafik".into(), len, Some((nx, ny)), Some((w, h))))
                     }
+                }
+            }
+            3 => {
+                // Schriftart (FNT / Typ 3): dx(u8), dy(u8) + 224 Glyphen-Slots
+                match decode_font(data, pos, None, PlayerColorPreset::Blue) {
+                    Ok((font, next_pos)) => {
+                        let len = next_pos.saturating_sub(pos);
+                        pos = next_pos;
+                        Ok((
+                            "schriftart".into(),
+                            len,
+                            None,
+                            Some((font.dx as u16, font.dy as u16)),
+                        ))
+                    }
+                    Err(e) => Err(format!("Fehler beim Lesen von Schriftart (Typ 3): {e}")),
                 }
             }
             5 => {

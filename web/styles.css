@@ -228,6 +228,135 @@ select, input[type="number"] {
   font-size: 0.84rem;
 }
 
+/* Lokaler Asset-Inspektor (Issue #29) */
+.inspector-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.inspector-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.inspector-toolbar label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.82rem;
+  color: var(--parchment-dim);
+}
+
+.inspector-toolbar label.inspector-check {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  padding-bottom: 6px;
+}
+
+.inspector-gallery {
+  margin-top: 12px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 10px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.inspector-tile {
+  background: rgba(18, 14, 10, 0.86);
+  border: 1px solid #5a442d;
+  border-radius: 8px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.inspector-canvas-wrap {
+  width: 100%;
+  min-height: 72px;
+  display: grid;
+  place-items: center;
+  overflow: auto;
+  border-radius: 4px;
+  border: 1px solid #3c2d1f;
+  background-image:
+    linear-gradient(45deg, #2b241c 25%, transparent 25%),
+    linear-gradient(-45deg, #2b241c 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #2b241c 75%),
+    linear-gradient(-45deg, transparent 75%, #2b241c 75%);
+  background-size: 12px 12px;
+  background-position: 0 0, 0 6px, 6px -6px, -6px 0;
+  background-color: #1c1610;
+  padding: 4px;
+}
+
+.inspector-canvas-wrap canvas {
+  image-rendering: pixelated;
+  max-width: 100%;
+}
+
+.inspector-tile-title {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--gold-bright);
+  text-align: center;
+  word-break: break-word;
+}
+
+.inspector-tile-meta {
+  font-size: 0.74rem;
+  color: var(--parchment-dim);
+  text-align: center;
+}
+
+.inspector-audio-grid {
+  margin-top: 12px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 12px;
+}
+
+.inspector-audio-col {
+  background: rgba(18, 14, 10, 0.72);
+  border: 1px solid #59442d;
+  border-radius: 8px;
+  padding: 10px;
+}
+
+.inspector-audio-col h3 {
+  margin: 0 0 8px;
+  font-size: 0.92rem;
+  color: var(--gold-bright);
+}
+
+.audio-track-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  background: rgba(255, 255, 255, 0.04);
+  border-radius: 4px;
+  font-size: 0.8rem;
+}
+
+.audio-waveform {
+  width: 96px;
+  height: 24px;
+  background: #14100c;
+  border: 1px solid #493825;
+  border-radius: 3px;
+}
+
 .hint-text {
   font-size: 0.82rem;
   color: var(--parchment-dim);

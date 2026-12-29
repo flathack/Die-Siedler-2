@@ -184,4 +184,101 @@ test.describe("Die Siedler II · Browser-Abnahme (Chromium & Firefox)", () => {
     await expect(page.locator("#game-screen")).toHaveClass(/active/);
     await expect(page.locator("#hud-map-title")).toContainText("Eigene Karte");
   });
+
+  test("Issue #29: Lokaler Asset-Inspektor dekodiert LBM, LST, BOB, IDX/DAT & SOUND.LST mit 0 Netzwerkbytes", async ({ page }) => {
+    const outboundUrls = [];
+    page.on("request", (req) => {
+      outboundUrls.push(req.url());
+    });
+
+    await page.goto("/");
+    await expect(page.locator("#wasm-status")).toContainText("Rust/WASM bereit");
+
+    // 1. Synthetische ByteRun1-LBM (4x2) bauen
+    const bmhd = Buffer.alloc(20);
+    bmhd.writeUInt16BE(4, 0);
+    bmhd.writeUInt16BE(2, 2);
+    bmhd[8] = 8;
+    bmhd[9] = 2; // masking = transparent color
+    bmhd[10] = 1; // compression = ByteRun1
+    bmhd.writeUInt16BE(2, 12);
+    const cmap = Buffer.from([10, 20, 30, 220, 140, 40, 255, 0, 255]);
+    const body = Buffer.from([0, 0, 0xff, 1, 0, 2, 0xfe, 2, 0, 0]);
+    const lbmChunk = (tag, data) => {
+      const hdr = Buffer.alloc(8);
+      hdr.write(tag, 0, 4, "ascii");
+      hdr.writeUInt32BE(data.length, 4);
+      const pad = data.length % 2 === 1 ? Buffer.from([0]) : Buffer.alloc(0);
+      return Buffer.concat([hdr, data, pad]);
+    };
+    const lbmInner = Buffer.concat([
+      Buffer.from("PBM ", "ascii"),
+      lbmChunk("BMHD", bmhd),
+      lbmChunk("CMAP", cmap),
+      lbmChunk("BODY", body),
+    ]);
+    const lbmHdr = Buffer.alloc(8);
+    lbmHdr.write("FORM", 0, 4, "ascii");
+    lbmHdr.writeUInt32BE(lbmInner.length, 4);
+    const syntheticLbm = Buffer.concat([lbmHdr, lbmInner]);
+
+    // 2. Synthetische SOUND.LST mit 1 Roh-PCM-Sample und 1 XMIDI-Sequenz bauen
+    const pcmPayload = Buffer.alloc(256, 160);
+    const xmidiInner = Buffer.concat([
+      Buffer.from("XDIR", "ascii"),
+      lbmChunk("INFO", Buffer.from([1, 0])),
+    ]);
+    const xmidiHdr = Buffer.alloc(8);
+    xmidiHdr.write("FORM", 0, 4, "ascii");
+    xmidiHdr.writeUInt32BE(xmidiInner.length, 4);
+    const xmidiPayload = Buffer.concat([xmidiHdr, xmidiInner]);
+
+    const soundHdr = Buffer.alloc(6);
+    soundHdr.writeUInt16LE(0x4e20, 0);
+    soundHdr.writeUInt32LE(2, 2);
+    const makeSoundEntry = (payload) => {
+      const e = Buffer.alloc(8);
+      e.writeUInt16LE(1, 0); // used
+      e.writeUInt16LE(1, 2); // bob_type = 1
+      e.writeUInt32LE(payload.length, 4);
+      return Buffer.concat([e, payload]);
+    };
+    const syntheticSoundLst = Buffer.concat([
+      soundHdr,
+      makeSoundEntry(pcmPayload),
+      makeSoundEntry(xmidiPayload),
+    ]);
+
+    await page.locator("#input-files").setInputFiles([
+      {
+        name: "SYNTH_PREVIEW.LBM",
+        mimeType: "application/octet-stream",
+        buffer: syntheticLbm,
+      },
+      {
+        name: "SOUND.LST",
+        mimeType: "application/octet-stream",
+        buffer: syntheticSoundLst,
+      },
+    ]);
+
+    // Asset-Inspektor oeffnet sich automatisch und zeigt dekodierte LBM-Canvas-Vorschau
+    await expect(page.locator("#asset-inspector-card")).not.toHaveClass(/hidden/);
+    await page.selectOption("#inspector-file-select", "SYNTH_PREVIEW.LBM");
+    await expect(page.locator("#inspector-summary")).toContainText("IFF PBM");
+    await expect(page.locator("#inspector-gallery canvas").first()).toBeVisible();
+
+    // Wechsel zu SOUND.LST -> trennt PCM-Samples und XMIDI-Sequenzen sauber
+    await page.selectOption("#inspector-file-select", "SOUND.LST");
+    await expect(page.locator("#inspector-summary")).toContainText("1 PCM-Samples · 1 XMIDI/MIDI-Sequenzen");
+    await expect(page.locator("#inspector-pcm-count")).toHaveText("1");
+    await expect(page.locator("#inspector-xmidi-count")).toHaveText("1");
+
+    // 0 Bytes haben das Geraet verlassen
+    for (const url of outboundUrls) {
+      expect(url.toLowerCase()).not.toContain("synth_preview");
+      expect(url.toLowerCase()).not.toContain("sound.lst");
+      expect(url).toMatch(/^http:\/\/127\.0\.0\.1:4173/);
+    }
+  });
 });

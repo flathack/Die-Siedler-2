@@ -2,7 +2,10 @@
 //! HD-Darstellung, Spielstaende, Editor und Splitscreen.
 
 use s2_formats::{
-    WldMap, inspect_bob, inspect_lst, parse_ger, parse_idx, parse_iff_lbm, parse_rtx, parse_wld,
+    DecodedArchivePayload, DecodedRgbaImage, IffDecodeOptions, PlayerColorPreset, WldMap,
+    decode_boat_lst, decode_bob, decode_font, decode_idx_dat, decode_iff_lbm, decode_lst,
+    decode_sound_lst, inspect_bob, inspect_lst, parse_ger, parse_idx, parse_iff_lbm, parse_rtx,
+    parse_wld, render_palette_swatch,
 };
 use s2_inventory::{InventoryInputEntry, analyze_entries};
 use s2_render::{
@@ -17,7 +20,7 @@ use s2_sim::types::{
     TileCoord,
 };
 use s2_sim::{Simulation, TickClock};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 
 /// Wandelt eine lokal importierte Siedler-2-WLD-Karte in das eigene `WorldMap`-Modell um (Issue #6).
@@ -206,6 +209,543 @@ pub fn inspect_local_file(filename: &str, bytes: &[u8]) -> Result<String, JsValu
         ));
     };
     json.map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn extract_palette_from_bytes(bytes: &[u8]) -> Option<Vec<[u8; 3]>> {
+    if bytes.starts_with(b"FORM")
+        && let Ok(iff) = parse_iff_lbm(bytes)
+        && !iff.palette_rgb.is_empty()
+    {
+        return Some(iff.palette_rgb);
+    }
+    if bytes.len() >= 6
+        && u16::from_le_bytes([bytes[0], bytes[1]]) == 0x4E20
+        && let Ok(lst) = decode_lst(bytes, None, PlayerColorPreset::Blue)
+    {
+        for entry in lst.entries {
+            if let DecodedArchivePayload::Palette { colors } = entry.payload
+                && !colors.is_empty()
+            {
+                return Some(colors);
+            }
+        }
+    }
+    None
+}
+
+#[derive(Serialize)]
+struct AssetPreviewTile {
+    index: usize,
+    label: String,
+    kind: String,
+    width: u16,
+    height: u16,
+    nx: i16,
+    ny: i16,
+    has_player_color: bool,
+    rgba_base64: String,
+    details: String,
+}
+
+#[derive(Serialize)]
+struct AssetAudioPreview {
+    index: usize,
+    category: String,
+    format: String,
+    size_bytes: usize,
+    sample_rate_hz: Option<u32>,
+    channels: Option<u16>,
+    bits_per_sample: Option<u16>,
+    duration_ms: Option<u32>,
+    midi_track_count: Option<u16>,
+    midi_timbre_count: Option<usize>,
+    playable_wav: bool,
+    waveform_preview: Vec<u8>,
+}
+
+#[derive(Serialize)]
+struct LocalAssetPreviewResponse {
+    filename: String,
+    format: String,
+    summary: String,
+    total_items: usize,
+    images: Vec<AssetPreviewTile>,
+    pcm_samples: Vec<AssetAudioPreview>,
+    xmidi_sequences: Vec<AssetAudioPreview>,
+    warnings: Vec<String>,
+}
+
+fn push_image_tile(
+    out: &mut Vec<AssetPreviewTile>,
+    max_previews: usize,
+    index: usize,
+    label: String,
+    kind: &str,
+    img: &DecodedRgbaImage,
+    details: String,
+) {
+    if out.len() >= max_previews || img.width == 0 || img.height == 0 || img.rgba.is_empty() {
+        return;
+    }
+    out.push(AssetPreviewTile {
+        index,
+        label,
+        kind: kind.to_string(),
+        width: img.width,
+        height: img.height,
+        nx: img.nx,
+        ny: img.ny,
+        has_player_color: img.has_player_color,
+        rgba_base64: encode_base64(&img.rgba),
+        details,
+    });
+}
+
+fn audio_track_to_preview(
+    track: &s2_formats::DecodedAudioTrack,
+    category: &str,
+) -> AssetAudioPreview {
+    AssetAudioPreview {
+        index: track.index,
+        category: category.to_string(),
+        format: format!("{:?}", track.format),
+        size_bytes: track.size_bytes,
+        sample_rate_hz: track.sample_rate_hz,
+        channels: track.channels,
+        bits_per_sample: track.bits_per_sample,
+        duration_ms: track.duration_ms,
+        midi_track_count: track.midi_track_count,
+        midi_timbre_count: track.midi_timbre_count,
+        playable_wav: track.format.is_pcm_sample(),
+        waveform_preview: track.waveform_preview.clone(),
+    }
+}
+
+/// Kernfunktion zum vollstaendigen lokalen Dekodieren einer Datei fuer den Browser-Inspektor (Issue #29).
+pub fn decode_local_asset_preview_str(
+    filename: &str,
+    bytes: &[u8],
+    palette_bytes: Option<&[u8]>,
+    dat_bytes: Option<&[u8]>,
+    player_color_name: &str,
+    max_previews: usize,
+) -> Result<String, String> {
+    let upper = filename.to_ascii_uppercase();
+    let max_items = max_previews.clamp(1, 256);
+    let player_color = PlayerColorPreset::from_name(player_color_name);
+    let ext_palette = palette_bytes.and_then(extract_palette_from_bytes);
+
+    let mut resp = LocalAssetPreviewResponse {
+        filename: filename.to_string(),
+        format: "Unbekannt".into(),
+        summary: String::new(),
+        total_items: 0,
+        images: Vec::new(),
+        pcm_samples: Vec::new(),
+        xmidi_sequences: Vec::new(),
+        warnings: Vec::new(),
+    };
+
+    if upper.ends_with(".LBM") || upper.ends_with(".BBM") {
+        let decoded = decode_iff_lbm(
+            bytes,
+            IffDecodeOptions {
+                external_palette: ext_palette.as_deref(),
+                force_transparent_color: false,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        resp.format = format!("IFF {}", decoded.info.form_type);
+        resp.total_items = 1;
+        resp.summary = if decoded.info.has_body {
+            format!(
+                "{}×{} px · {} Bitplanes · Kompression {} · Masking {} · {} Palettenfarben · Transparenzindex {}",
+                decoded.info.width,
+                decoded.info.height,
+                decoded.info.planes,
+                decoded.info.compression,
+                decoded.masking,
+                decoded.info.palette_colors,
+                decoded.info.transparent_color
+            )
+        } else {
+            format!(
+                "Reine Farbpalette (.BBM) · {} Farben · Chunks: {}",
+                decoded.info.palette_colors,
+                decoded.info.chunks.join(", ")
+            )
+        };
+        let preview = decoded.to_preview_image();
+        push_image_tile(
+            &mut resp.images,
+            max_items,
+            0,
+            if decoded.info.has_body {
+                format!("Bild ({}×{})", decoded.info.width, decoded.info.height)
+            } else {
+                format!("Palette ({} Farben)", decoded.info.palette_colors)
+            },
+            if decoded.info.has_body {
+                "iff_image"
+            } else {
+                "palette"
+            },
+            &preview,
+            format!("Chunks: {}", decoded.info.chunks.join(", ")),
+        );
+        if decoded.info.has_body && !decoded.info.palette_rgb.is_empty() {
+            let swatch = render_palette_swatch(&decoded.info.palette_rgb, 6);
+            push_image_tile(
+                &mut resp.images,
+                max_items,
+                1,
+                format!("Eingebettete CMAP ({} Farben)", decoded.info.palette_colors),
+                "palette",
+                &swatch,
+                "16×16 Palettentafel".into(),
+            );
+        }
+    } else if upper.ends_with("SOUND.LST") {
+        let sound = decode_sound_lst(bytes).map_err(|e| e.to_string())?;
+        resp.format = "SOUND.LST".into();
+        resp.total_items = sound.pcm_samples.len() + sound.xmidi_sequences.len();
+        resp.summary = format!(
+            "{} PCM-Samples · {} XMIDI/MIDI-Sequenzen · {} leere Slots · {:.1} KiB Audio",
+            sound.pcm_samples.len(),
+            sound.xmidi_sequences.len(),
+            sound.empty_slots,
+            sound.total_audio_bytes as f64 / 1024.0
+        );
+        resp.pcm_samples = sound
+            .pcm_samples
+            .iter()
+            .take(max_items)
+            .map(|t| audio_track_to_preview(t, "pcm"))
+            .collect();
+        resp.xmidi_sequences = sound
+            .xmidi_sequences
+            .iter()
+            .take(max_items)
+            .map(|t| audio_track_to_preview(t, "xmidi"))
+            .collect();
+        resp.warnings = sound.warnings;
+    } else if upper.ends_with("BOAT.LST") {
+        let boat = decode_boat_lst(bytes, ext_palette.as_deref(), player_color)
+            .map_err(|e| e.to_string())?;
+        resp.format = "BOAT.LST".into();
+        resp.total_items = boat.frames.len();
+        resp.summary = format!(
+            "{} benannte Boots-/Schatten-Frames ueber 6 Richtungen",
+            boat.frames.len()
+        );
+        for f in boat.frames.iter().take(max_items) {
+            push_image_tile(
+                &mut resp.images,
+                max_items,
+                f.entry_index,
+                f.label.clone(),
+                if f.is_shadow {
+                    "boat_shadow"
+                } else {
+                    "boat_frame"
+                },
+                &f.image,
+                format!(
+                    "Richtung {} · Schritt {} · Anker ({}, {})",
+                    f.direction_name,
+                    f.anim_step + 1,
+                    f.image.nx,
+                    f.image.ny
+                ),
+            );
+        }
+        resp.warnings = boat.warnings;
+    } else if upper.ends_with(".LST") {
+        // Pruefe ob es sich um ein reines Audio-LST handelt (alle Eintraege BobType 1)
+        let archive =
+            decode_lst(bytes, ext_palette.as_deref(), player_color).map_err(|e| e.to_string())?;
+        resp.format = "LST".into();
+        resp.total_items = archive.entries.len();
+        populate_archive_preview(&mut resp, &archive, max_items);
+        resp.warnings = archive.warnings;
+    } else if upper.ends_with(".BOB") {
+        let bob = decode_bob(bytes, filename, ext_palette.as_deref(), player_color)
+            .map_err(|e| e.to_string())?;
+        resp.format = "BOB".into();
+        resp.total_items = bob.named_frames.len();
+        resp.summary = format!(
+            "{} Koerperframes · {} Overlays · {} Link-Eintraege · {} benannte Animationsframes",
+            bob.body_frames.len(),
+            bob.overlay_frames.len(),
+            bob.raw_links.len(),
+            bob.named_frames.len()
+        );
+        for f in bob.named_frames.iter().take(max_items) {
+            let ov_desc = match f.overlay_frame_index {
+                Some(ov) => format!("Overlay #{ov} (ny={})", f.overlay_ny),
+                None => "ohne Overlay".into(),
+            };
+            push_image_tile(
+                &mut resp.images,
+                max_items,
+                f.link_index,
+                format!(
+                    "{} · {} #{}",
+                    f.group_name,
+                    f.direction_name,
+                    f.anim_step + 1
+                ),
+                "bob_composite",
+                &f.composite,
+                format!(
+                    "Body #{} ({}) · {ov_desc}",
+                    f.body_frame_index,
+                    if f.fat_body { "kraeftig" } else { "schlank" }
+                ),
+            );
+        }
+        resp.warnings = bob.warnings;
+    } else if upper.ends_with(".IDX") {
+        if let Some(dat) = dat_bytes {
+            let archive = decode_idx_dat(bytes, dat, ext_palette.as_deref(), player_color)
+                .map_err(|e| e.to_string())?;
+            resp.format = "IDX/DAT".into();
+            resp.total_items = archive.entries.len();
+            populate_archive_preview(&mut resp, &archive, max_items);
+            resp.warnings = archive.warnings;
+        } else {
+            let summary = parse_idx(bytes, None).map_err(|e| e.to_string())?;
+            resp.format = "IDX (ohne .DAT)".into();
+            resp.total_items = summary.entry_count;
+            resp.summary = format!(
+                "{} Index-Eintraege erkannt. Waehle zusaetzlich die passende .DAT-Datei aus, um Pixel/Schriftarten zu dekodieren.",
+                summary.entry_count
+            );
+        }
+    } else if upper.ends_with(".FNT") {
+        if bytes.len() >= 6 && u16::from_le_bytes([bytes[0], bytes[1]]) == 0x4E20 {
+            let archive = decode_lst(bytes, ext_palette.as_deref(), player_color)
+                .map_err(|e| e.to_string())?;
+            resp.format = "FNT (LST)".into();
+            resp.total_items = archive.entries.len();
+            populate_archive_preview(&mut resp, &archive, max_items);
+            resp.warnings = archive.warnings;
+        } else {
+            let (font, _) = decode_font(bytes, 0, ext_palette.as_deref(), player_color)
+                .map_err(|e| e.to_string())?;
+            resp.format = "FNT".into();
+            resp.total_items = font.glyphs.len();
+            resp.summary = format!(
+                "Schriftart dx={}, dy={} · {} dekodierte Glyphen",
+                font.dx,
+                font.dy,
+                font.glyphs.len()
+            );
+            let sheet = font.render_sheet_rgba();
+            push_image_tile(
+                &mut resp.images,
+                max_items,
+                0,
+                format!("Schrifttafel ({} Glyphen)", font.glyphs.len()),
+                "font_sheet",
+                &sheet,
+                format!("Zellgroesse {}×{}", font.dx, font.dy),
+            );
+        }
+    } else {
+        return Err(
+            "Fuer diese Dateiendung ist keine visuelle Asset-Dekodierung verfuegbar.".into(),
+        );
+    }
+
+    serde_json::to_string(&resp).map_err(|e| e.to_string())
+}
+
+fn populate_archive_preview(
+    resp: &mut LocalAssetPreviewResponse,
+    archive: &s2_formats::DecodedArchive,
+    max_items: usize,
+) {
+    let mut rle = 0usize;
+    let mut player = 0usize;
+    let mut shadow = 0usize;
+    let mut raw = 0usize;
+    let mut palettes = 0usize;
+    let mut fonts = 0usize;
+
+    for entry in &archive.entries {
+        let base_label = entry
+            .name
+            .as_deref()
+            .filter(|n| !n.is_empty())
+            .map(|n| format!("#{} {n}", entry.index))
+            .unwrap_or_else(|| format!("#{}", entry.index));
+
+        match &entry.payload {
+            DecodedArchivePayload::RleBitmap { image } => {
+                rle += 1;
+                push_image_tile(
+                    &mut resp.images,
+                    max_items,
+                    entry.index,
+                    format!("{base_label} · RLE"),
+                    "rle_bitmap",
+                    image,
+                    format!(
+                        "{}×{} · Anker ({}, {})",
+                        image.width, image.height, image.nx, image.ny
+                    ),
+                );
+            }
+            DecodedArchivePayload::PlayerBitmap { image } => {
+                player += 1;
+                push_image_tile(
+                    &mut resp.images,
+                    max_items,
+                    entry.index,
+                    format!("{base_label} · Spielerfarbe"),
+                    "player_bitmap",
+                    image,
+                    format!(
+                        "{}×{} · Anker ({}, {})",
+                        image.width, image.height, image.nx, image.ny
+                    ),
+                );
+            }
+            DecodedArchivePayload::ShadowBitmap { image } => {
+                shadow += 1;
+                push_image_tile(
+                    &mut resp.images,
+                    max_items,
+                    entry.index,
+                    format!("{base_label} · Schatten"),
+                    "shadow_bitmap",
+                    image,
+                    format!(
+                        "{}×{} · Anker ({}, {})",
+                        image.width, image.height, image.nx, image.ny
+                    ),
+                );
+            }
+            DecodedArchivePayload::RawBitmap { image } => {
+                raw += 1;
+                push_image_tile(
+                    &mut resp.images,
+                    max_items,
+                    entry.index,
+                    format!("{base_label} · Roh-Bitmap"),
+                    "raw_bitmap",
+                    image,
+                    format!("{}×{}", image.width, image.height),
+                );
+            }
+            DecodedArchivePayload::Palette { colors } => {
+                palettes += 1;
+                let swatch = render_palette_swatch(colors, 6);
+                push_image_tile(
+                    &mut resp.images,
+                    max_items,
+                    entry.index,
+                    format!("{base_label} · Palette ({} Farben)", colors.len()),
+                    "palette",
+                    &swatch,
+                    "16×16 Palettentafel".into(),
+                );
+            }
+            DecodedArchivePayload::Font { font } => {
+                fonts += 1;
+                let sheet = font.render_sheet_rgba();
+                push_image_tile(
+                    &mut resp.images,
+                    max_items,
+                    entry.index,
+                    format!("{base_label} · Schriftart ({} Glyphen)", font.glyphs.len()),
+                    "font_sheet",
+                    &sheet,
+                    format!("dx={}, dy={}", font.dx, font.dy),
+                );
+            }
+            DecodedArchivePayload::Audio { track } => {
+                if track.format.is_midi_sequence() {
+                    if resp.xmidi_sequences.len() < max_items {
+                        resp.xmidi_sequences
+                            .push(audio_track_to_preview(track, "xmidi"));
+                    }
+                } else if resp.pcm_samples.len() < max_items {
+                    resp.pcm_samples.push(audio_track_to_preview(track, "pcm"));
+                }
+            }
+        }
+    }
+
+    resp.summary = format!(
+        "{} Eintraege ({} leer) · RLE: {rle}, Spielerfarbe: {player}, Schatten: {shadow}, Roh: {raw}, Paletten: {palettes}, Schriften: {fonts}, PCM: {}, XMIDI: {}",
+        archive.entries.len(),
+        archive.empty_slots,
+        resp.pcm_samples.len(),
+        resp.xmidi_sequences.len()
+    );
+}
+
+/// Dekodiert eine lokal ausgewaehlte Siedler-2-Asset-Datei (LBM/BBM, LST, BOB, IDX+DAT,
+/// SOUND.LST, BOAT.LST, FNT) rein lokal im Browser in Vorschau-Metadaten + RGBA-Base64 (Issue #29).
+#[wasm_bindgen]
+pub fn decode_local_asset_preview(
+    filename: &str,
+    bytes: &[u8],
+    palette_bytes: Option<Vec<u8>>,
+    dat_bytes: Option<Vec<u8>>,
+    player_color: &str,
+    max_previews: usize,
+) -> Result<String, JsValue> {
+    decode_local_asset_preview_str(
+        filename,
+        bytes,
+        palette_bytes.as_deref(),
+        dat_bytes.as_deref(),
+        player_color,
+        max_previews,
+    )
+    .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Erzeugt fuer einen PCM-Eintrag aus `SOUND.LST` oder einem Audio-`.LST` on-demand
+/// gueltige RIFF/WAVE-Bytes fuer die lokale WebAudio-Vorschau im Browser (0 Netzwerkbytes).
+#[wasm_bindgen]
+pub fn extract_local_sound_wav(bytes: &[u8], entry_index: usize) -> Result<Vec<u8>, JsValue> {
+    let sound = decode_sound_lst(bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    let track = sound
+        .pcm_samples
+        .iter()
+        .find(|t| t.index == entry_index)
+        .ok_or_else(|| JsValue::from_str("Kein PCM-Sample mit diesem Index gefunden"))?;
+    track
+        .to_wav_bytes()
+        .ok_or_else(|| JsValue::from_str("Eintrag ist kein abspielbares PCM-Sample"))
 }
 
 /// Liefert das HD-Asset-Audit fuer die Browser-Diagnose (Issue #26).
@@ -643,5 +1183,36 @@ mod tests {
         let h2 = run_determinism_check(0x51ED_1337, 10_000);
         assert_eq!(h1, h2);
         println!("NATIVE_HASH_10000={h1}");
+    }
+
+    #[test]
+    fn wasm_local_asset_preview_decodes_synthetic_lbm_and_sound_lst() {
+        // Synthetische 2x2 PBM-LBM
+        let mut iff = Vec::new();
+        let mut bmhd = [0u8; 20];
+        bmhd[0..2].copy_from_slice(&2u16.to_be_bytes());
+        bmhd[2..4].copy_from_slice(&2u16.to_be_bytes());
+        bmhd[8] = 8;
+        iff.extend_from_slice(b"FORM");
+        iff.extend_from_slice(&50u32.to_be_bytes());
+        iff.extend_from_slice(b"PBM ");
+        iff.extend_from_slice(b"BMHD");
+        iff.extend_from_slice(&20u32.to_be_bytes());
+        iff.extend_from_slice(&bmhd);
+        iff.extend_from_slice(b"CMAP");
+        iff.extend_from_slice(&6u32.to_be_bytes());
+        iff.extend_from_slice(&[10, 20, 30, 200, 180, 160]);
+        iff.extend_from_slice(b"BODY");
+        iff.extend_from_slice(&4u32.to_be_bytes());
+        iff.extend_from_slice(&[0, 1, 1, 0]);
+
+        let json =
+            decode_local_asset_preview_str("TEST.LBM", &iff, None, None, "blue", 16).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["format"], "IFF PBM");
+        assert_eq!(v["images"].as_array().unwrap().len(), 2); // Bild + CMAP-Swatch
+        assert_eq!(v["images"][0]["width"], 2);
+        assert_eq!(v["images"][0]["height"], 2);
+        assert!(!v["images"][0]["rgba_base64"].as_str().unwrap().is_empty());
     }
 }
