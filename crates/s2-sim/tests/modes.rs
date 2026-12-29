@@ -226,8 +226,13 @@ fn satisfy(world: &mut SimWorld, objective: Objective) {
         Objective::ExploreTiles(n) => {
             world.outdoor = s2_sim::OutdoorState::new_for_world(world.width, world.height);
             let total = world.outdoor.explored.len();
-            for i in 0..(n as usize).min(total) {
-                world.outdoor.explored[i] = true;
+            for slot in world
+                .outdoor
+                .explored
+                .iter_mut()
+                .take((n as usize).min(total))
+            {
+                *slot = true;
             }
         }
     }
