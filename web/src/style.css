@@ -103,3 +103,271 @@ body,
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+
+
+/* ---- Classic Settlers II draggable stone/wood windows (#72) ---- */
+.s2-ui-toolbar {
+  position: fixed;
+  top: 46px;
+  left: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  z-index: 30;
+  max-width: 780px;
+}
+
+.s2-window {
+  position: fixed;
+  background: linear-gradient(180deg, #4d4336 0%, #342c23 100%);
+  border: 2px solid #a58a5e;
+  border-radius: 5px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.7), inset 0 0 0 1px #2a2118;
+  display: flex;
+  flex-direction: column;
+  min-width: 240px;
+  max-width: 92vw;
+  max-height: 86vh;
+  color: #f3e7c9;
+  font-size: 12px;
+}
+
+.s2-win-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  background: linear-gradient(180deg, #7c6a4e 0%, #544530 100%);
+  border-bottom: 1px solid #a58a5e;
+  border-radius: 3px 3px 0 0;
+  cursor: move;
+  font-weight: 700;
+  color: #ffe2a0;
+  text-shadow: 1px 1px 1px #000;
+  touch-action: none;
+}
+
+.s2-win-buttons {
+  display: flex;
+  gap: 4px;
+}
+
+.s2-win-pin,
+.s2-win-close {
+  background: #3a3025;
+  color: #f7ebd2;
+  border: 1px solid #a58a5e;
+  border-radius: 3px;
+  padding: 1px 5px;
+  cursor: pointer;
+  font-size: 11px;
+  line-height: 1.2;
+}
+
+.s2-win-pin[aria-pressed="true"] {
+  background: #8b6c2f;
+  border-color: #ffd984;
+}
+
+.s2-win-pinned {
+  border-color: #ffd984;
+}
+
+.s2-win-body {
+  padding: 8px;
+  overflow: auto;
+  user-select: text;
+}
+
+.s2-window-scroll {
+  max-height: 370px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.s2-btn-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.s2-btn-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.s2-btn-small {
+  padding: 2px 6px;
+  font-size: 10.5px;
+}
+
+.s2-btn-danger {
+  background: linear-gradient(180deg, #8a3b2b 0%, #5d2419 100%);
+  border-color: #c2735c;
+}
+
+.s2-active {
+  background: linear-gradient(180deg, #9b7d31 0%, #6a531c 100%);
+  border-color: #ffd984;
+}
+
+.s2-hint {
+  color: #d8c59c;
+  font-size: 11px;
+  margin: 4px 0 6px;
+}
+
+.s2-tile-info p {
+  margin: 2px 0;
+}
+
+.s2-inspector-grid {
+  display: grid;
+  grid-template-columns: 110px 1fr;
+  gap: 3px 8px;
+  margin: 6px 0;
+}
+
+.s2-subpanel {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid #6e5a3e;
+}
+
+.s2-subpanel h4 {
+  margin-bottom: 4px;
+  color: #ffe2a0;
+}
+
+.s2-lock-list {
+  max-height: 150px;
+  overflow-y: auto;
+  margin-top: 5px;
+  border: 1px solid #5f4c33;
+  padding: 4px;
+}
+
+.s2-lock-row {
+  display: grid;
+  grid-template-columns: 1fr 28px 72px 78px;
+  gap: 4px;
+  align-items: center;
+  padding: 1px 0;
+  font-size: 10.5px;
+}
+
+.s2-dist-row,
+.s2-prio-row,
+.s2-tool-row,
+.s2-slider-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 3px 0;
+}
+
+.s2-dist-row > span:first-child {
+  width: 110px;
+}
+
+.s2-bar {
+  flex: 1;
+  height: 8px;
+  background: #1c1710;
+  border: 1px solid #5f4c33;
+}
+
+.s2-bar-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #9c7a34, #ffd984);
+}
+
+.s2-prio-rank {
+  width: 18px;
+  text-align: right;
+  color: #ffd984;
+}
+
+.s2-prio-name {
+  flex: 1;
+}
+
+.s2-tool-name {
+  width: 110px;
+}
+
+.s2-prio-bar {
+  max-width: 130px;
+}
+
+.s2-tool-prio,
+.s2-tool-count {
+  width: 22px;
+  text-align: center;
+}
+
+.s2-slider-row label {
+  width: 140px;
+}
+
+.s2-slider-row input[type="range"] {
+  flex: 1;
+}
+
+.s2-graphs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.s2-graph-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+}
+
+.s2-graph-card canvas,
+#minimap-canvas,
+#lupe-canvas {
+  width: 100%;
+  display: block;
+  border: 1px solid #a58a5e;
+  background: #102030;
+}
+
+.s2-mm-layers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 6px;
+  font-size: 11px;
+}
+
+.s2-msg-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 0;
+  border-bottom: 1px solid #4a3c2b;
+}
+
+.s2-msg-tick {
+  color: #c9b37e;
+}
+
+.s2-msg-text {
+  flex: 1;
+}
+
+.s2-lupe-panel {
+  margin-top: 8px;
+}
+
+#lupe-canvas {
+  height: 180px;
+}

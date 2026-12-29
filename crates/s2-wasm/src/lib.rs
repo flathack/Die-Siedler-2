@@ -275,6 +275,74 @@ struct MaritimeSummary {
     expeditions_returned: u32,
 }
 
+#[derive(Serialize)]
+struct BuildingInspectorSummary {
+    id: u32,
+    player: u8,
+    kind: u8,
+    kind_name: String,
+    x: u16,
+    y: u16,
+    built: bool,
+    paused: bool,
+    worker: String,
+    required_tool: String,
+    productivity_percent: u32,
+    production_count: u32,
+    gold_supply: bool,
+    inputs: BTreeMap<String, u16>,
+    outputs: BTreeMap<String, u16>,
+    is_storage: bool,
+    storage_wares: BTreeMap<String, u16>,
+    storage_professions: BTreeMap<String, u16>,
+    locked_wares: Vec<String>,
+    released_wares: Vec<String>,
+    locked_professions: Vec<String>,
+    released_professions: Vec<String>,
+    harbor_expedition_id: Option<u32>,
+    harbor_expedition_state: Option<String>,
+}
+
+#[derive(Serialize)]
+struct MinimapBuilding {
+    id: u32,
+    x: u16,
+    y: u16,
+    kind: u8,
+    player: u8,
+}
+
+#[derive(Serialize)]
+struct MinimapData {
+    width: u16,
+    height: u16,
+    terrain: Vec<u8>,
+    owner: Vec<u8>,
+    buildings: Vec<MinimapBuilding>,
+    flags: Vec<[u16; 2]>,
+    roads: Vec<Vec<[u16; 2]>>,
+}
+
+#[derive(Serialize)]
+struct UiBuildingEntry {
+    id: u32,
+    player: u8,
+    kind_name: String,
+    x: u16,
+    y: u16,
+    built: bool,
+}
+
+#[derive(Serialize)]
+struct UiMeta {
+    tool_names: Vec<String>,
+    tool_orders: Vec<u16>,
+    tool_priority: Vec<String>,
+    transport_priority: Vec<String>,
+    sliders: Vec<SlidersSummary>,
+    buildings: Vec<UiBuildingEntry>,
+}
+
 #[wasm_bindgen]
 pub struct WasmGameEngine {
     world: SimWorld,
@@ -1414,6 +1482,368 @@ impl WasmGameEngine {
 
     pub fn ai_scenario_ticks(&self) -> f64 {
         AI_GOLDEN_BENCHMARK_TICKS as f64
+    }
+
+    pub fn raise_tool_priority_cmd(&mut self, player: u8, tool: u8) -> bool {
+        let Some(&t) = Tool::ALL.get(tool as usize) else {
+            return false;
+        };
+        if let Some(pe) = self.world.economy.player_mut(player) {
+            if let Some(pos) = pe.tool_priority.iter().position(|&x| x == t)
+                && pos > 0
+            {
+                pe.tool_priority.swap(pos, pos - 1);
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn set_building_paused(&mut self, building_id: u32, paused: bool) -> bool {
+        if let Some(b) = self.world.economy.building_mut(building_id) {
+            b.paused = paused;
+            return true;
+        }
+        false
+    }
+
+    pub fn demolish_building_cmd(&mut self, building_id: u32) -> bool {
+        self.world.economy.demolish_building(building_id)
+    }
+
+    pub fn move_transport_priority(&mut self, player: u8, group: u8, delta: i32) -> bool {
+        let Some(&g) = s2_sim::WarePriorityGroup::DEFAULT_ORDER.get(group as usize) else {
+            return false;
+        };
+        self.world
+            .logistics
+            .priorities
+            .entry(player)
+            .or_default()
+            .move_group(g, delta);
+        self.world.logistics.routing_dirty = true;
+        true
+    }
+
+    pub fn center_camera_world(&mut self, wx: f32, wy: f32) {
+        self.camera.center_x = wx;
+        self.camera.center_y = wy;
+    }
+
+    pub fn send_geologist_cmd(&mut self, x: u16, y: u16) -> bool {
+        if x >= self.world.width || y >= self.world.height {
+            return false;
+        }
+        self.world.apply_command(SimCommand::SendGeologist {
+            player: 0,
+            target: HexNode::new(x, y),
+        });
+        true
+    }
+
+    pub fn send_scout_cmd(&mut self, x: u16, y: u16) -> bool {
+        if x >= self.world.width || y >= self.world.height {
+            return false;
+        }
+        let from = self
+            .world
+            .economy
+            .buildings
+            .iter()
+            .find(|b| b.player == 0 && b.kind == BuildingKind::Headquarters)
+            .map(|b| b.node)
+            .unwrap_or(HexNode::new(self.world.width / 2, self.world.height / 2));
+        self.world.apply_command(SimCommand::SendScout {
+            player: 0,
+            from,
+            target: HexNode::new(x, y),
+        });
+        true
+    }
+
+    pub fn demolish_flag_at(&mut self, x: u16, y: u16) -> bool {
+        if x >= self.world.width || y >= self.world.height {
+            return false;
+        }
+        let node = HexNode::new(x, y);
+        if let Some(fid) = self.world.logistics.flag_id_at_node(node) {
+            self.world
+                .apply_command(SimCommand::DemolishFlag { flag_id: fid });
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn center_camera_on_node(&mut self, x: u16, y: u16) -> bool {
+        if x >= self.world.width || y >= self.world.height {
+            return false;
+        }
+        let idx = HexNode::new(x, y).index(self.world.width);
+        let (wx, wy) = node_world_pos(x, y, self.world.heights[idx]);
+        self.camera.center_x = wx;
+        self.camera.center_y = wy;
+        true
+    }
+
+    pub fn camera_center_state(&self) -> Float32Array {
+        Float32Array::from(
+            [self.camera.center_x, self.camera.center_y, self.camera.zoom].as_slice(),
+        )
+    }
+
+    pub fn building_inspector_json(&self, building_id: u32) -> String {
+        let Some(b) = self.world.economy.building(building_id) else {
+            return "{}".to_string();
+        };
+        let mut inputs = BTreeMap::new();
+        let mut outputs = BTreeMap::new();
+        for w in Ware::ALL {
+            if b.inputs[w.index()] > 0 {
+                inputs.insert(w.name_de().to_string(), b.inputs[w.index()]);
+            }
+            if b.outputs[w.index()] > 0 {
+                outputs.insert(w.name_de().to_string(), b.outputs[w.index()]);
+            }
+        }
+        let mut storage_wares = BTreeMap::new();
+        let mut storage_professions = BTreeMap::new();
+        let mut locked_wares = Vec::new();
+        let mut released_wares = Vec::new();
+        let mut locked_professions = Vec::new();
+        let mut released_professions = Vec::new();
+        if let Some(st) = &b.storage {
+            for w in Ware::ALL {
+                if st.wares[w.index()] > 0 {
+                    storage_wares.insert(w.name_de().to_string(), st.wares[w.index()]);
+                }
+                if st.inbound_locked_wares[w.index()] {
+                    locked_wares.push(w.name_de().to_string());
+                }
+                if st.release_wares[w.index()] {
+                    released_wares.push(w.name_de().to_string());
+                }
+            }
+            for p in s2_sim::Profession::ALL {
+                if st.professions[p.index()] > 0 {
+                    storage_professions.insert(p.name_de().to_string(), st.professions[p.index()]);
+                }
+                if st.inbound_locked_professions[p.index()] {
+                    locked_professions.push(p.name_de().to_string());
+                }
+                if st.release_professions[p.index()] {
+                    released_professions.push(p.name_de().to_string());
+                }
+            }
+        }
+        let cycle = b
+            .kind
+            .static_recipe()
+            .map(|r| r.cycle_ticks)
+            .or_else(|| {
+                if b.kind == BuildingKind::Shipyard {
+                    Some(b.shipyard_mode.recipe().cycle_ticks)
+                } else if matches!(b.kind, BuildingKind::Toolsmith | BuildingKind::Smith) {
+                    Some(900)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(900)
+            .max(1);
+        let productivity =
+            if !b.built || b.paused || b.worker.is_none() && b.kind.required_profession().is_some()
+            {
+                0
+            } else if b.production_count > 0 {
+                100
+            } else {
+                ((b.work_ticks * 100) / cycle).min(100)
+            };
+        let expedition = self
+            .world
+            .maritime
+            .expeditions
+            .iter()
+            .rev()
+            .find(|e| e.harbor_id == building_id);
+        let summary = BuildingInspectorSummary {
+            id: b.id,
+            player: b.player,
+            kind: b.kind as u8,
+            kind_name: b.kind.name_de().to_string(),
+            x: b.node.x,
+            y: b.node.y,
+            built: b.built,
+            paused: b.paused,
+            worker: b
+                .worker
+                .map(|p| p.name_de().to_string())
+                .unwrap_or_default(),
+            required_tool: b
+                .kind
+                .required_tool()
+                .map(|t| t.name_de().to_string())
+                .unwrap_or_default(),
+            productivity_percent: productivity,
+            production_count: b.production_count,
+            gold_supply: b.gold_supply,
+            inputs,
+            outputs,
+            is_storage: b.kind.is_storage(),
+            storage_wares,
+            storage_professions,
+            locked_wares,
+            released_wares,
+            locked_professions,
+            released_professions,
+            harbor_expedition_id: expedition.map(|e| e.id),
+            harbor_expedition_state: expedition.map(|e| format!("{:?}", e.state)),
+        };
+        serde_json::to_string(&summary).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    pub fn minimap_data_json(&self) -> String {
+        let w = self.world.width;
+        let h = self.world.height;
+        let count = (w as usize) * (h as usize);
+        let mut terrain = Vec::with_capacity(count);
+        for i in 0..count {
+            let t = if self.world.heights[i] <= 1
+                || self.world.tri_up[i].is_water()
+                || self.world.tri_down[i].is_water()
+            {
+                0
+            } else if self.world.heights[i] <= 3 {
+                1
+            } else if self.world.heights[i] <= 13 {
+                2
+            } else if self.world.heights[i] <= 20 {
+                3
+            } else {
+                4
+            };
+            terrain.push(t);
+        }
+        let owner = self
+            .world
+            .territory_owner
+            .iter()
+            .map(|o| o.unwrap_or(255))
+            .collect();
+        let buildings = self
+            .world
+            .economy
+            .buildings
+            .iter()
+            .map(|b| MinimapBuilding {
+                id: b.id,
+                x: b.node.x,
+                y: b.node.y,
+                kind: b.kind as u8,
+                player: b.player,
+            })
+            .collect();
+        let flags = self
+            .world
+            .logistics
+            .flags
+            .values()
+            .map(|f| [f.node.x, f.node.y])
+            .collect();
+        let roads = self
+            .world
+            .logistics
+            .roads
+            .values()
+            .map(|r| r.nodes.iter().map(|n| [n.x, n.y]).collect())
+            .collect();
+        let data = MinimapData {
+            width: w,
+            height: h,
+            terrain,
+            owner,
+            buildings,
+            flags,
+            roads,
+        };
+        serde_json::to_string(&data).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    pub fn ui_meta_json(&self) -> String {
+        let mut tool_names = Vec::new();
+        let mut tool_orders = Vec::new();
+        let mut tool_priority = Vec::new();
+        if let Some(pe) = self.world.economy.player(0) {
+            for t in Tool::ALL {
+                tool_names.push(t.name_de().to_string());
+                tool_orders.push(pe.tool_orders[t.index()]);
+            }
+            for t in pe.tool_priority {
+                tool_priority.push(t.name_de().to_string());
+            }
+        }
+        let transport_priority = self
+            .world
+            .logistics
+            .priorities
+            .get(&0)
+            .map(|cfg| cfg.order.to_vec())
+            .unwrap_or_else(|| s2_sim::WarePriorityGroup::DEFAULT_ORDER.to_vec())
+            .into_iter()
+            .map(|g| match g {
+                s2_sim::WarePriorityGroup::Coins => "Münzen",
+                s2_sim::WarePriorityGroup::Weapons => "Waffen",
+                s2_sim::WarePriorityGroup::Beer => "Bier",
+                s2_sim::WarePriorityGroup::Iron => "Eisen",
+                s2_sim::WarePriorityGroup::Gold => "Gold",
+                s2_sim::WarePriorityGroup::Coal => "Kohle",
+                s2_sim::WarePriorityGroup::Boards => "Bretter",
+                s2_sim::WarePriorityGroup::Stones => "Steine",
+                s2_sim::WarePriorityGroup::MineFood => "Minen-Nahrung",
+                s2_sim::WarePriorityGroup::Tools => "Werkzeuge",
+                s2_sim::WarePriorityGroup::Agriculture => "Landwirtschaft",
+                s2_sim::WarePriorityGroup::RawWood => "Rohholz",
+                s2_sim::WarePriorityGroup::Boats => "Boote",
+                s2_sim::WarePriorityGroup::Water => "Wasser",
+            })
+            .map(|s| s.to_string())
+            .collect();
+        let sliders = self
+            .world
+            .military
+            .sliders
+            .iter()
+            .map(|s| SlidersSummary {
+                defense_ratio: s.defense_ratio,
+                attack_strength: s.attack_strength,
+                occupation_inland: s.occupation_inland,
+                occupation_border_front: s.occupation_border_front,
+            })
+            .collect();
+        let buildings = self
+            .world
+            .economy
+            .buildings
+            .iter()
+            .map(|b| UiBuildingEntry {
+                id: b.id,
+                player: b.player,
+                kind_name: b.kind.name_de().to_string(),
+                x: b.node.x,
+                y: b.node.y,
+                built: b.built,
+            })
+            .collect();
+        let meta = UiMeta {
+            tool_names,
+            tool_orders,
+            tool_priority,
+            transport_priority,
+            sliders,
+            buildings,
+        };
+        serde_json::to_string(&meta).unwrap_or_else(|_| "{}".to_string())
     }
 
     pub fn economy_summary_json(&self) -> String {

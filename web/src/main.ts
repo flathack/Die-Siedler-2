@@ -20,6 +20,7 @@ import initWasm, {
   wasm_run_ai_determinism_benchmark_hex,
 } from "./wasm-pkg/s2_wasm.js";
 import { CanvasSampleStats, WebGl2Renderer } from "./webgl";
+import { createClassicUi } from "./ui";
 
 export type GraphicsMode = "hd" | "original-xbrz";
 
@@ -257,6 +258,90 @@ export interface MaritimeSummary {
   expeditions_returned: number;
 }
 
+export interface BuildingInspectorData {
+  id: number;
+  player: number;
+  kind: number;
+  kind_name: string;
+  x: number;
+  y: number;
+  built: boolean;
+  paused: boolean;
+  worker: string;
+  required_tool: string;
+  productivity_percent: number;
+  production_count: number;
+  gold_supply: boolean;
+  inputs: Record<string, number>;
+  outputs: Record<string, number>;
+  is_storage: boolean;
+  storage_wares: Record<string, number>;
+  storage_professions: Record<string, number>;
+  locked_wares: string[];
+  released_wares: string[];
+  locked_professions: string[];
+  released_professions: string[];
+  harbor_expedition_id: number | null;
+  harbor_expedition_state: string | null;
+}
+
+export interface MinimapBuilding {
+  id: number;
+  x: number;
+  y: number;
+  kind: number;
+  player: number;
+}
+
+export interface MinimapData {
+  width: number;
+  height: number;
+  terrain: number[];
+  owner: number[];
+  buildings: MinimapBuilding[];
+  flags: number[][];
+  roads: number[][][];
+}
+
+export interface UiMeta {
+  tool_names: string[];
+  tool_orders: number[];
+  tool_priority: string[];
+  transport_priority: string[];
+  sliders: Array<{
+    defense_ratio: number;
+    attack_strength: number;
+    occupation_inland: number;
+    occupation_border_front: number;
+  }>;
+  buildings: Array<{
+    id: number;
+    player: number;
+    kind_name: string;
+    x: number;
+    y: number;
+    built: boolean;
+  }>;
+}
+
+export interface HistorySample {
+  tick: number;
+  land: number;
+  buildings: number;
+  population: number;
+  wares: number;
+  military_strength: number;
+  gold: number;
+}
+
+export interface PostboxMessage {
+  id: number;
+  tick: number;
+  text: string;
+  x: number;
+  y: number;
+}
+
 export interface S2DebugApi {
   ready: boolean;
   rendererBackend: () => string;
@@ -360,6 +445,21 @@ export interface S2DebugApi {
   startAiDemo: () => number;
   runAiDeterminism: () => string;
   aiGoldenHash: () => string;
+  buildingInspector: (buildingId: number) => BuildingInspectorData;
+  minimapData: () => MinimapData;
+  uiMeta: () => UiMeta;
+  raiseToolPriority: (player: number, tool: number) => boolean;
+  setBuildingPaused: (buildingId: number, paused: boolean) => boolean;
+  demolishBuilding: (buildingId: number) => boolean;
+  moveTransportPriority: (player: number, group: number, delta: number) => boolean;
+  centerCameraOn: (x: number, y: number) => void;
+  centerCameraWorld: (wx: number, wy: number) => void;
+  cameraState: () => { centerX: number; centerY: number; zoom: number; viewportW: number; viewportH: number };
+  sendGeologist: (x: number, y: number) => boolean;
+  sendScout: (x: number, y: number) => boolean;
+  demolishFlagAt: (x: number, y: number) => boolean;
+  uiHistory: () => HistorySample[];
+  postboxMessages: () => PostboxMessage[];
   sampleCanvasStats: () => CanvasSampleStats;
   buildSampleWld: (title: string, width: number, height: number) => Uint8Array;
   importLocalAssets: (
@@ -393,6 +493,120 @@ async function bootstrap(): Promise<void> {
 
   let gfxMode: GraphicsMode = "hd";
   let showSites = false;
+  const uiHistory: HistorySample[] = [];
+  const postboxMessages: PostboxMessage[] = [];
+  let nextMessageId = 1;
+  let lastSampleTick = -1;
+  let lastSignsPlaced = 0;
+  let lastDuelsStarted = 0;
+  let lastDuelsResolved = 0;
+  let lastBuildingsRazed = 0;
+  let lastColoniesFounded = 0;
+  let lastExpeditionsStarted = 0;
+  let lastJobsDelivered = 0;
+
+  const notifyUi = () => {
+    window.dispatchEvent(new CustomEvent("s2-ui-refresh"));
+  };
+  const pushMessage = (text: string, x: number, y: number) => {
+    const msg: PostboxMessage = {
+      id: nextMessageId++,
+      tick: engine.tick_count(),
+      text,
+      x,
+      y,
+    };
+    postboxMessages.unshift(msg);
+    if (postboxMessages.length > 40) postboxMessages.length = 40;
+  };
+  const recordHistory = (force: boolean) => {
+    const tick = engine.tick_count();
+    if (!force && tick - lastSampleTick < 100) return;
+    if (!force && tick === lastSampleTick) return;
+    lastSampleTick = tick;
+    let summary: EconomySummary;
+    let military: MilitarySummary;
+    try {
+      summary = JSON.parse(engine.economy_summary_json()) as EconomySummary;
+      military = JSON.parse(engine.military_summary_json()) as MilitarySummary;
+    } catch {
+      return;
+    }
+    let population = 0;
+    let wares = 0;
+    let military_strength = 0;
+    let gold = 0;
+    for (const n of summary.nations) {
+      for (const v of Object.values(n.storage_wares)) wares += v;
+      for (const v of Object.values(n.produced)) wares += Math.min(v, 25);
+      for (const v of Object.values(n.storage_professions)) population += v;
+      gold += n.storage_wares["Goldmünzen"] ?? 0;
+      military_strength += n.soldiers;
+      for (const [k, v] of Object.entries(n.produced)) {
+        if (k === "Schwert" || k === "Schild") military_strength += Math.min(v, 5);
+      }
+    }
+    population += engine.outdoor_agent_count();
+    const sample: HistorySample = {
+      tick,
+      land: military.active_tiles + military.border_stones,
+      buildings: summary.buildings,
+      population,
+      wares,
+      military_strength,
+      gold,
+    };
+    uiHistory.push(sample);
+    if (uiHistory.length > 180) uiHistory.shift();
+    notifyUi();
+  };
+  const scanEvents = () => {
+    try {
+      const outdoor = JSON.parse(engine.outdoor_summary_json()) as OutdoorSummary;
+      if (outdoor.stats.signs_placed > lastSignsPlaced) {
+        const sign = outdoor.signs[outdoor.signs.length - 1];
+        pushMessage(
+          `Rohstofffund: ${sign?.resource_name ?? "Rohstoff"} (${sign?.size_name ?? "?"}) entdeckt`,
+          sign?.x ?? 32,
+          sign?.y ?? 32
+        );
+        lastSignsPlaced = outdoor.stats.signs_placed;
+      }
+      const military = JSON.parse(engine.military_summary_json()) as MilitarySummary;
+      if (military.duels_started > lastDuelsStarted) {
+        pushMessage("Angriff auf ein feindliches Gebäude gestartet!", 32, 32);
+        lastDuelsStarted = military.duels_started;
+      }
+      if (military.duels_resolved > lastDuelsResolved) {
+        const diff = military.buildings_captured + military.buildings_razed;
+        const text =
+          diff > 0
+            ? military.buildings_captured > 0 && military.buildings_razed === lastBuildingsRazed
+              ? "Feindliches Gebäude erobert!"
+              : "Feindliches Gebäude niedergebrannt!"
+            : "Duell beendet.";
+        pushMessage(text, 32, 32);
+        lastDuelsResolved = military.duels_resolved;
+        lastBuildingsRazed = military.buildings_razed;
+      }
+      const maritime = JSON.parse(engine.maritime_summary_json()) as MaritimeSummary;
+      if (maritime.expeditions_started > lastExpeditionsStarted) {
+        pushMessage("Expedition in See gestochen!", 32, 32);
+        lastExpeditionsStarted = maritime.expeditions_started;
+      }
+      if (maritime.colonies_founded > lastColoniesFounded) {
+        const h = maritime.harbors[maritime.harbors.length - 1];
+        pushMessage("Neue Kolonie gegründet!", h?.x ?? 32, h?.y ?? 32);
+        lastColoniesFounded = maritime.colonies_founded;
+      }
+      const summary = JSON.parse(engine.economy_summary_json()) as EconomySummary;
+      if (summary.deliveries_completed > lastJobsDelivered) {
+        lastJobsDelivered = summary.deliveries_completed;
+      }
+    } catch {
+      // Ignore malformed/empty summaries before a demo starts.
+    }
+  };
 
   const syncViewport = () => {
     const { width, height } = renderer.resizeToDisplaySize();
@@ -445,6 +659,10 @@ async function bootstrap(): Promise<void> {
     hudMaritime.textContent = engine.maritime_active()
       ? `Seefahrt: ${engine.maritime_ship_count()} Schiffe`
       : "Seefahrt: Aus";
+    if (engine.tick_count() - lastSampleTick >= 100) {
+      recordHistory(true);
+      scanEvents();
+    }
   };
 
   const setBuildingSitesVisible = (visible: boolean) => {
@@ -877,6 +1095,8 @@ async function bootstrap(): Promise<void> {
     mapSize: () => ({ width: engine.map_width(), height: engine.map_height() }),
     stepTicks: (count: number) => {
       engine.step_ticks(count);
+      recordHistory(true);
+      scanEvents();
       renderNow(0, performance.now() * 0.001);
       syncHudText();
     },
@@ -913,6 +1133,9 @@ async function bootstrap(): Promise<void> {
     deliveredWareCount: () => engine.delivered_ware_count(),
     startEconomyDemo: () => {
       const count = engine.start_economy_demo();
+      pushMessage("Siedlung der vier Völker gegründet.", 16, 32);
+      recordHistory(true);
+      scanEvents();
       renderNow(0, performance.now() * 0.001);
       syncHudText();
       return count;
@@ -939,6 +1162,9 @@ async function bootstrap(): Promise<void> {
     ) => engine.set_storage_release(buildingId, profession, index, release),
     startOutdoorDemo: () => {
       const count = engine.start_outdoor_demo();
+      pushMessage("Außenarbeiter und Geologen sind unterwegs.", 32, 32);
+      recordHistory(true);
+      scanEvents();
       renderer.uploadTerrain(engine.terrain_vertices());
       renderNow(0, performance.now() * 0.001);
       syncHudText();
@@ -950,6 +1176,9 @@ async function bootstrap(): Promise<void> {
     entityInstances: (alpha: number) => engine.entity_instances(alpha),
     startMilitaryDemo: () => {
       const count = engine.start_military_demo();
+      pushMessage("Grenzsteine abgesteckt, Militär bereit.", 32, 32);
+      recordHistory(true);
+      scanEvents();
       renderer.uploadTerrain(engine.terrain_vertices());
       renderNow(0, performance.now() * 0.001);
       syncHudText();
@@ -971,6 +1200,9 @@ async function bootstrap(): Promise<void> {
       engine.visibility_level_at(player, x, y),
     startMaritimeDemo: () => {
       const count = engine.start_maritime_demo();
+      pushMessage("Häfen geöffnet, Schiffe liegen bereit.", 32, 32);
+      recordHistory(true);
+      scanEvents();
       renderer.uploadTerrain(engine.terrain_vertices());
       renderNow(0, performance.now() * 0.001);
       syncHudText();
@@ -1074,6 +1306,9 @@ async function bootstrap(): Promise<void> {
     },
     startAiDemo: () => {
       const count = engine.start_ai_demo();
+      pushMessage("KI-Siedlung startet ihren Aufbau.", 42, 32);
+      recordHistory(true);
+      scanEvents();
       renderer.uploadTerrain(engine.terrain_vertices());
       renderNow(0, performance.now() * 0.001);
       syncHudText();
@@ -1081,6 +1316,35 @@ async function bootstrap(): Promise<void> {
     },
     runAiDeterminism: () => wasm_run_ai_determinism_benchmark_hex(),
     aiGoldenHash: () => wasm_ai_golden_hash_hex(),
+    buildingInspector: (buildingId: number) =>
+      JSON.parse(engine.building_inspector_json(buildingId)) as BuildingInspectorData,
+    minimapData: () => JSON.parse(engine.minimap_data_json()) as MinimapData,
+    uiMeta: () => JSON.parse(engine.ui_meta_json()) as UiMeta,
+    raiseToolPriority: (player: number, tool: number) =>
+      engine.raise_tool_priority_cmd(player, tool),
+    setBuildingPaused: (buildingId: number, paused: boolean) =>
+      engine.set_building_paused(buildingId, paused),
+    demolishBuilding: (buildingId: number) =>
+      engine.demolish_building_cmd(buildingId),
+    moveTransportPriority: (player: number, group: number, delta: number) =>
+      engine.move_transport_priority(player, group, delta),
+    centerCameraOn: (x: number, y: number) => {
+      engine.center_camera_on_node(x, y);
+      renderNow(0, performance.now() * 0.001);
+    },
+    centerCameraWorld: (wx: number, wy: number) => {
+      engine.center_camera_world(wx, wy);
+      renderNow(0, performance.now() * 0.001);
+    },
+    cameraState: () => {
+      const c = engine.camera_state();
+      return { centerX: c[0], centerY: c[1], zoom: c[2], viewportW: c[3], viewportH: c[4] };
+    },
+    sendGeologist: (x: number, y: number) => engine.send_geologist_cmd(x, y),
+    sendScout: (x: number, y: number) => engine.send_scout_cmd(x, y),
+    demolishFlagAt: (x: number, y: number) => engine.demolish_flag_at(x, y),
+    uiHistory: () => uiHistory.slice(),
+    postboxMessages: () => postboxMessages.slice(),
     sampleCanvasStats: () => renderer.sampleCanvasStats(),
     buildSampleWld: (title: string, width: number, height: number) =>
       wasm_build_clean_wld_sample(title, width, height),
@@ -1096,6 +1360,8 @@ async function bootstrap(): Promise<void> {
     },
     getAssetManifest: () => assetStore.getManifest(),
   };
+
+  createClassicUi();
 
   const frame = (now: number) => {
     const dt = Math.min(now - lastFrameTime, 250);

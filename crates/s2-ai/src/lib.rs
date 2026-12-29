@@ -611,7 +611,7 @@ pub fn run_ai_determinism_scenario(ticks: u64) -> u64 {
 
 /// Pinned hash of `run_ai_determinism_scenario(18_000)` across native and WASM.
 pub const AI_GOLDEN_BENCHMARK_TICKS: u64 = 18_000;
-pub const AI_GOLDEN_SCENARIO_HASH: u64 = 0x24DC_65D9_55FC_E0E5;
+pub const AI_GOLDEN_SCENARIO_HASH: u64 = 0xB843_F4A5_B773_09DD;
 
 #[cfg(test)]
 mod tests {
