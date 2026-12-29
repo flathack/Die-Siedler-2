@@ -75,7 +75,7 @@ test.describe("Issue #68: Deterministic Computer Opponent AI — Economy, Roads,
       const api = window.__S2_DEBUG__!;
       return { wasm: api.runAiDeterminism(), golden: api.aiGoldenHash() };
     });
-    expect(hashes.wasm).toBe("24DC65D955FCE0E5");
+    expect(hashes.wasm).toBe("B843F4A5B77309DD");
     expect(hashes.wasm).toBe(hashes.golden);
 
     const canvasStats = await page.evaluate(() => window.__S2_DEBUG__!.sampleCanvasStats());

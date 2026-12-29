@@ -104,6 +104,8 @@ pub struct Building {
     pub garrison: Vec<u8>,
     #[serde(default = "default_true")]
     pub gold_supply: bool,
+    #[serde(default)]
+    pub paused: bool,
     pub ammo: u8,
     pub shipyard_mode: ShipyardMode,
     pub smith_next_shield: bool,
@@ -163,6 +165,7 @@ impl Building {
             soldiers: 0,
             garrison: Vec::new(),
             gold_supply: true,
+            paused: false,
             ammo: 0,
             shipyard_mode: ShipyardMode::Rowboats,
             smith_next_shield: false,
@@ -319,6 +322,15 @@ impl Economy {
 
     pub fn spawn_headquarters(&mut self, player: u8, node: HexNode) -> u32 {
         self.spawn_building(player, BuildingKind::Headquarters, node, true, None)
+    }
+
+    pub fn demolish_building(&mut self, building_id: u32) -> bool {
+        if let Some(pos) = self.buildings.iter().position(|b| b.id == building_id) {
+            self.buildings.remove(pos);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn grant_ware(&mut self, storage_id: u32, ware: Ware, count: u16) -> bool {
@@ -1507,6 +1519,7 @@ impl Economy {
                 h.write_u8(r);
             }
             h.write_bool(b.gold_supply);
+            h.write_bool(b.paused);
             h.write_u8(b.ammo);
             h.write_u8(b.shipyard_mode as u8);
             h.write_bool(b.smith_next_shield);
@@ -1573,7 +1586,7 @@ fn tick_one_building(b: &mut Building, pe: &mut PlayerEconomy, tool_stock: &[u32
         }
         return;
     }
-    if b.kind.is_storage() || b.kind == BuildingKind::Catapult {
+    if b.kind.is_storage() || b.kind == BuildingKind::Catapult || b.paused {
         return;
     }
     if b.kind == BuildingKind::ScoutTower {
