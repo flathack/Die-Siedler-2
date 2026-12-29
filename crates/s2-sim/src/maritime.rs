@@ -5,6 +5,10 @@ use crate::types::{BuildingId, Direction, PlayerId, ShipId, TileCoord, WareId, W
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+fn default_ship_facing() -> Direction {
+    Direction::East
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ShipState {
@@ -34,6 +38,10 @@ pub struct Ship {
     pub id: ShipId,
     pub owner: PlayerId,
     pub coord: TileCoord,
+    #[serde(default)]
+    pub prev_coord: Option<TileCoord>,
+    #[serde(default = "default_ship_facing")]
+    pub facing: Direction,
     pub state: ShipState,
     pub cargo_wares: Vec<WareId>,
     pub passengers: Vec<WorkerKind>,

@@ -107,6 +107,14 @@ impl TickClock {
         }
         steps
     }
+
+    /// Liefert den Sub-Tick-Interpolationsanteil `0.0..=1.0` fuer fluessige 60/120/144-FPS-Darstellung (Issue #52).
+    pub fn fractional_alpha(&self) -> f64 {
+        if self.paused || self.tab_hidden || !self.accumulator_ms.is_finite() {
+            return 0.0;
+        }
+        (self.accumulator_ms / FIXED_TICK_MS).clamp(0.0, 1.0)
+    }
 }
 
 /// Kampf-Bilanz fuer Nachvollziehbarkeit (Issue #20).
@@ -1321,6 +1329,8 @@ impl Simulation {
                 owner,
                 kind,
                 coord,
+                prev_coord: None,
+                facing: Direction::East,
                 task: WorkerTask::IdleAtWarehouse { warehouse_id: 0 },
                 hp: 4 + kind.soldier_rank().unwrap_or(0),
             },
@@ -2161,6 +2171,8 @@ impl Simulation {
                             id: sid,
                             owner: b_snap.owner,
                             coord: water,
+                            prev_coord: None,
+                            facing: Direction::East,
                             state: ShipState::IdleAtHarbor {
                                 harbor_id: home_harbor,
                             },
@@ -2672,8 +2684,13 @@ impl Simulation {
                             let is_garrisoning_soldier =
                                 b.kind.is_military() && w.kind.is_soldier();
                             let b_coord = b.coord;
+                            let next_facing = self.map.facing_between(w.coord, b_coord);
                             if let Some(wm) = self.workers.get_mut(&wid) {
+                                wm.prev_coord = Some(wm.coord);
                                 wm.coord = b_coord;
+                                if let Some(f) = next_facing {
+                                    wm.facing = f;
+                                }
                                 wm.task = if is_garrisoning_soldier {
                                     WorkerTask::Garrisoned { building_id }
                                 } else {
@@ -2697,14 +2714,28 @@ impl Simulation {
                         } else {
                             self.release_worker_to_warehouse(wid, w.owner);
                         }
-                    } else if let Some(wm) = self.workers.get_mut(&wid) {
-                        wm.coord = path[step_index.min(path.len() - 1)];
-                        wm.task = WorkerTask::WalkingToWorkplace {
-                            building_id,
-                            path,
-                            step_index,
-                            step_progress,
-                        };
+                    } else {
+                        let cur = path[step_index.min(path.len() - 1)];
+                        let look_target = path.get(step_index + 1).copied().unwrap_or(cur);
+                        let next_facing = self
+                            .map
+                            .facing_between(cur, look_target)
+                            .or_else(|| self.map.facing_between(w.coord, cur));
+                        if let Some(wm) = self.workers.get_mut(&wid) {
+                            if wm.coord != cur {
+                                wm.prev_coord = Some(wm.coord);
+                            }
+                            wm.coord = cur;
+                            if let Some(f) = next_facing {
+                                wm.facing = f;
+                            }
+                            wm.task = WorkerTask::WalkingToWorkplace {
+                                building_id,
+                                path,
+                                step_index,
+                                step_progress,
+                            };
+                        }
                     }
                 }
                 WorkerTask::CarrierOnRoad {
@@ -2766,8 +2797,16 @@ impl Simulation {
                                             r.is_donkey_road = true;
                                         }
                                     }
+                                    let drop_coord = road.path[path_index];
+                                    let next_facing = self.map.facing_between(w.coord, drop_coord);
                                     if let Some(wm) = self.workers.get_mut(&wid) {
-                                        wm.coord = road.path[path_index];
+                                        if wm.coord != drop_coord {
+                                            wm.prev_coord = Some(wm.coord);
+                                        }
+                                        wm.coord = drop_coord;
+                                        if let Some(f) = next_facing {
+                                            wm.facing = f;
+                                        }
                                         wm.task = WorkerTask::CarrierOnRoad {
                                             road_id,
                                             carrying: None,
@@ -2782,8 +2821,31 @@ impl Simulation {
                                 }
                             }
                         }
+                        let cur = road.path[path_index];
+                        let target_idx = if to_flag == road.flag_b {
+                            road.path.len() - 1
+                        } else {
+                            0
+                        };
+                        let look_idx = if path_index < target_idx {
+                            path_index + 1
+                        } else if path_index > target_idx {
+                            path_index - 1
+                        } else {
+                            path_index
+                        };
+                        let next_facing = self
+                            .map
+                            .facing_between(cur, road.path[look_idx])
+                            .or_else(|| self.map.facing_between(w.coord, cur));
                         if let Some(wm) = self.workers.get_mut(&wid) {
-                            wm.coord = road.path[path_index];
+                            if wm.coord != cur {
+                                wm.prev_coord = Some(wm.coord);
+                            }
+                            wm.coord = cur;
+                            if let Some(f) = next_facing {
+                                wm.facing = f;
+                            }
                             wm.task = WorkerTask::CarrierOnRoad {
                                 road_id,
                                 carrying: Some(ware_id),
@@ -2845,8 +2907,22 @@ impl Simulation {
                             } else {
                                 road.path.len() - 1
                             };
+                            let start_coord = road.path[start_idx];
+                            let look_idx = if src_f == road.flag_a {
+                                (start_idx + 1).min(road.path.len() - 1)
+                            } else {
+                                start_idx.saturating_sub(1)
+                            };
+                            let next_facing = self
+                                .map
+                                .facing_between(start_coord, road.path[look_idx])
+                                .or_else(|| self.map.facing_between(w.coord, start_coord));
                             if let Some(wm) = self.workers.get_mut(&wid) {
-                                wm.coord = road.path[start_idx];
+                                wm.prev_coord = Some(wm.coord);
+                                wm.coord = start_coord;
+                                if let Some(f) = next_facing {
+                                    wm.facing = f;
+                                }
                                 wm.task = WorkerTask::CarrierOnRoad {
                                     road_id,
                                     carrying: Some(ware_id),
@@ -2859,13 +2935,20 @@ impl Simulation {
                             }
                         } else if returning_to_center {
                             let mid = road.path.len() / 2;
+                            let prev_c = road.path[path_index];
                             if path_index < mid {
                                 path_index += 1;
                             } else if path_index > mid {
                                 path_index -= 1;
                             }
+                            let next_c = road.path[path_index];
+                            let next_facing = self.map.facing_between(prev_c, next_c);
                             if let Some(wm) = self.workers.get_mut(&wid) {
-                                wm.coord = road.path[path_index];
+                                wm.prev_coord = Some(prev_c);
+                                wm.coord = next_c;
+                                if let Some(f) = next_facing {
+                                    wm.facing = f;
+                                }
                                 wm.task = WorkerTask::CarrierOnRoad {
                                     road_id,
                                     carrying: None,
@@ -2904,11 +2987,31 @@ impl Simulation {
                         }
                         if step_index >= path.len() {
                             stage = 1;
+                            let next_facing = self.map.facing_between(w.coord, target_coord);
                             if let Some(wm) = self.workers.get_mut(&wid) {
+                                wm.prev_coord = Some(target_coord);
                                 wm.coord = target_coord;
+                                if let Some(f) = next_facing {
+                                    wm.facing = f;
+                                }
                             }
-                        } else if let Some(wm) = self.workers.get_mut(&wid) {
-                            wm.coord = path[step_index];
+                        } else {
+                            let cur = path[step_index];
+                            let look_target =
+                                path.get(step_index + 1).copied().unwrap_or(target_coord);
+                            let next_facing = self
+                                .map
+                                .facing_between(cur, look_target)
+                                .or_else(|| self.map.facing_between(w.coord, cur));
+                            if let Some(wm) = self.workers.get_mut(&wid) {
+                                if wm.coord != cur {
+                                    wm.prev_coord = Some(wm.coord);
+                                }
+                                wm.coord = cur;
+                                if let Some(f) = next_facing {
+                                    wm.facing = f;
+                                }
+                            }
                         }
                     } else if stage == 1 {
                         // Sichtbare Arbeit vor Ort (Holzhacken, Pflanzen, Steine klopfen, Ernten, Jagen, Angeln)
@@ -2919,6 +3022,18 @@ impl Simulation {
                             stage = 2;
                             step_index = path.len().saturating_sub(1);
                             step_progress = 0;
+                            let look_back = if step_index > 0 {
+                                path[step_index - 1]
+                            } else {
+                                home_coord
+                            };
+                            let next_facing = self.map.facing_between(target_coord, look_back);
+                            if let Some(wm) = self.workers.get_mut(&wid) {
+                                wm.prev_coord = Some(target_coord);
+                                if let Some(f) = next_facing {
+                                    wm.facing = f;
+                                }
+                            }
                         }
                     } else {
                         // Rueckweg zum Gebaeude (mit Ertrag auf der Schulter!)
@@ -2932,8 +3047,13 @@ impl Simulation {
                                 {
                                     self.spawn_produced_ware_at_flag(b.owner, b.flag_id, ware);
                                 }
+                                let next_facing = self.map.facing_between(w.coord, home_coord);
                                 if let Some(wm) = self.workers.get_mut(&wid) {
+                                    wm.prev_coord = Some(home_coord);
                                     wm.coord = home_coord;
+                                    if let Some(f) = next_facing {
+                                        wm.facing = f;
+                                    }
                                     wm.task = WorkerTask::WorkingAtBuilding { building_id };
                                 }
                                 continue;
@@ -2941,8 +3061,24 @@ impl Simulation {
                                 step_index -= 1;
                             }
                         }
+                        let cur = path[step_index];
+                        let look_target = if step_index > 0 {
+                            path[step_index - 1]
+                        } else {
+                            home_coord
+                        };
+                        let next_facing = self
+                            .map
+                            .facing_between(cur, look_target)
+                            .or_else(|| self.map.facing_between(w.coord, cur));
                         if let Some(wm) = self.workers.get_mut(&wid) {
-                            wm.coord = path[step_index];
+                            if wm.coord != cur {
+                                wm.prev_coord = Some(wm.coord);
+                            }
+                            wm.coord = cur;
+                            if let Some(f) = next_facing {
+                                wm.facing = f;
+                            }
                         }
                     }
                     if let Some(wm) = self.workers.get_mut(&wid) {
@@ -3005,10 +3141,16 @@ impl Simulation {
                             );
                         }
                         if let Some(next_wp) = waypoints.pop() {
+                            let old_c = target;
                             target = next_wp;
                             remaining_ticks = 18;
+                            let next_facing = self.map.facing_between(old_c, target);
                             if let Some(wm) = self.workers.get_mut(&wid) {
+                                wm.prev_coord = Some(old_c);
                                 wm.coord = target;
+                                if let Some(f) = next_facing {
+                                    wm.facing = f;
+                                }
                                 wm.task = WorkerTask::GeologistSurveying {
                                     center_flag,
                                     remaining_ticks,
@@ -3019,14 +3161,23 @@ impl Simulation {
                         } else {
                             self.release_worker_to_warehouse(wid, w.owner);
                         }
-                    } else if let Some(wm) = self.workers.get_mut(&wid) {
-                        wm.coord = target;
-                        wm.task = WorkerTask::GeologistSurveying {
-                            center_flag,
-                            remaining_ticks,
-                            target,
-                            waypoints,
-                        };
+                    } else {
+                        let next_facing = self.map.facing_between(w.coord, target);
+                        if let Some(wm) = self.workers.get_mut(&wid) {
+                            if wm.coord != target {
+                                wm.prev_coord = Some(wm.coord);
+                            }
+                            wm.coord = target;
+                            if let Some(f) = next_facing {
+                                wm.facing = f;
+                            }
+                            wm.task = WorkerTask::GeologistSurveying {
+                                center_flag,
+                                remaining_ticks,
+                                target,
+                                waypoints,
+                            };
+                        }
                     }
                 }
                 WorkerTask::ScoutExploring {
@@ -3038,10 +3189,16 @@ impl Simulation {
                     remaining_ticks = remaining_ticks.saturating_sub(1);
                     if remaining_ticks == 0 {
                         if let Some(next_wp) = waypoints.pop() {
+                            let old_c = target;
                             target = next_wp;
                             remaining_ticks = 16;
+                            let next_facing = self.map.facing_between(old_c, target);
                             if let Some(wm) = self.workers.get_mut(&wid) {
+                                wm.prev_coord = Some(old_c);
                                 wm.coord = target;
+                                if let Some(f) = next_facing {
+                                    wm.facing = f;
+                                }
                                 wm.task = WorkerTask::ScoutExploring {
                                     center_flag,
                                     remaining_ticks,
@@ -3052,14 +3209,23 @@ impl Simulation {
                         } else {
                             self.release_worker_to_warehouse(wid, w.owner);
                         }
-                    } else if let Some(wm) = self.workers.get_mut(&wid) {
-                        wm.coord = target;
-                        wm.task = WorkerTask::ScoutExploring {
-                            center_flag,
-                            remaining_ticks,
-                            target,
-                            waypoints,
-                        };
+                    } else {
+                        let next_facing = self.map.facing_between(w.coord, target);
+                        if let Some(wm) = self.workers.get_mut(&wid) {
+                            if wm.coord != target {
+                                wm.prev_coord = Some(wm.coord);
+                            }
+                            wm.coord = target;
+                            if let Some(f) = next_facing {
+                                wm.facing = f;
+                            }
+                            wm.task = WorkerTask::ScoutExploring {
+                                center_flag,
+                                remaining_ticks,
+                                target,
+                                waypoints,
+                            };
+                        }
                     }
                 }
                 WorkerTask::DuelingAtFlag { .. } => {}
@@ -3077,15 +3243,29 @@ impl Simulation {
                     }
                     if step_index >= path.len() {
                         self.resolve_building_assault(wid, source_building, target_building);
-                    } else if let Some(wm) = self.workers.get_mut(&wid) {
-                        wm.coord = path[step_index.min(path.len() - 1)];
-                        wm.task = WorkerTask::Attacking {
-                            source_building,
-                            target_building,
-                            path,
-                            step_index,
-                            step_progress,
-                        };
+                    } else {
+                        let cur = path[step_index.min(path.len() - 1)];
+                        let look = path.get(step_index + 1).copied().unwrap_or(cur);
+                        let next_facing = self
+                            .map
+                            .facing_between(cur, look)
+                            .or_else(|| self.map.facing_between(w.coord, cur));
+                        if let Some(wm) = self.workers.get_mut(&wid) {
+                            if wm.coord != cur {
+                                wm.prev_coord = Some(wm.coord);
+                            }
+                            wm.coord = cur;
+                            if let Some(f) = next_facing {
+                                wm.facing = f;
+                            }
+                            wm.task = WorkerTask::Attacking {
+                                source_building,
+                                target_building,
+                                path,
+                                step_index,
+                                step_progress,
+                            };
+                        }
                     }
                 }
                 WorkerTask::ReturningHome {
@@ -3105,9 +3285,11 @@ impl Simulation {
                             && b.owner == w.owner
                             && let BuildingState::Active { garrison, .. } = &mut b.state
                         {
+                            let b_coord = b.coord;
                             garrison.push(wid);
                             if let Some(wm) = self.workers.get_mut(&wid) {
-                                wm.coord = b.coord;
+                                wm.prev_coord = Some(wm.coord);
+                                wm.coord = b_coord;
                                 wm.task = WorkerTask::Garrisoned {
                                     building_id: target_building,
                                 };
@@ -3115,14 +3297,28 @@ impl Simulation {
                         } else {
                             self.release_worker_to_warehouse(wid, w.owner);
                         }
-                    } else if let Some(wm) = self.workers.get_mut(&wid) {
-                        wm.coord = path[step_index.min(path.len() - 1)];
-                        wm.task = WorkerTask::ReturningHome {
-                            target_building,
-                            path,
-                            step_index,
-                            step_progress,
-                        };
+                    } else {
+                        let cur = path[step_index.min(path.len() - 1)];
+                        let look = path.get(step_index + 1).copied().unwrap_or(cur);
+                        let next_facing = self
+                            .map
+                            .facing_between(cur, look)
+                            .or_else(|| self.map.facing_between(w.coord, cur));
+                        if let Some(wm) = self.workers.get_mut(&wid) {
+                            if wm.coord != cur {
+                                wm.prev_coord = Some(wm.coord);
+                            }
+                            wm.coord = cur;
+                            if let Some(f) = next_facing {
+                                wm.facing = f;
+                            }
+                            wm.task = WorkerTask::ReturningHome {
+                                target_building,
+                                path,
+                                step_index,
+                                step_progress,
+                            };
+                        }
                     }
                 }
                 WorkerTask::ReturningToWarehouse { .. } => {
@@ -3433,8 +3629,10 @@ impl Simulation {
                         id,
                         kind: kinds[count % kinds.len()],
                         coord: TileCoord::new(x, y),
+                        prev_coord: None,
                         facing: Direction::East,
                         move_cooldown: 10 + (count as u8 % 10),
+                        step_ticks_left: 0,
                     },
                 );
                 count += 1;
@@ -3448,6 +3646,11 @@ impl Simulation {
             let Some(wl) = self.wildlife.get(&id).cloned() else {
                 continue;
             };
+            if wl.step_ticks_left > 0
+                && let Some(m) = self.wildlife.get_mut(&id)
+            {
+                m.step_ticks_left -= 1;
+            }
             if wl.move_cooldown > 0 {
                 if let Some(m) = self.wildlife.get_mut(&id) {
                     m.move_cooldown -= 1;
@@ -3467,8 +3670,10 @@ impl Simulation {
             });
             if let Some(m) = self.wildlife.get_mut(&id) {
                 if let Some(nc) = next_c {
+                    m.prev_coord = Some(wl.coord);
                     m.coord = nc;
                     m.facing = dir;
+                    m.step_ticks_left = 4;
                 }
                 m.move_cooldown = 18;
             }
@@ -3850,15 +4055,29 @@ impl Simulation {
                                 };
                             }
                         }
-                    } else if let Some(sm) = self.ships.get_mut(&sid) {
-                        sm.coord = path[step_index];
-                        sm.state = ShipState::SailingCargo {
-                            from_harbor,
-                            to_harbor,
-                            path,
-                            step_index,
-                            step_progress,
-                        };
+                    } else {
+                        let cur = path[step_index];
+                        let look = path.get(step_index + 1).copied().unwrap_or(cur);
+                        let next_facing = self
+                            .map
+                            .facing_between(cur, look)
+                            .or_else(|| self.map.facing_between(ship.coord, cur));
+                        if let Some(sm) = self.ships.get_mut(&sid) {
+                            if sm.coord != cur {
+                                sm.prev_coord = Some(sm.coord);
+                            }
+                            sm.coord = cur;
+                            if let Some(f) = next_facing {
+                                sm.facing = f;
+                            }
+                            sm.state = ShipState::SailingCargo {
+                                from_harbor,
+                                to_harbor,
+                                path,
+                                step_index,
+                                step_progress,
+                            };
+                        }
                     }
                 }
                 ShipState::Expedition {
@@ -3897,16 +4116,30 @@ impl Simulation {
                                 harbor_id: from_harbor,
                             };
                         }
-                    } else if let Some(sm) = self.ships.get_mut(&sid) {
-                        sm.coord = path[step_index];
-                        sm.state = ShipState::Expedition {
-                            from_harbor,
-                            target_harbor_spot,
-                            path,
-                            step_index,
-                            step_progress,
-                            builders_aboard,
-                        };
+                    } else {
+                        let cur = path[step_index];
+                        let look = path.get(step_index + 1).copied().unwrap_or(cur);
+                        let next_facing = self
+                            .map
+                            .facing_between(cur, look)
+                            .or_else(|| self.map.facing_between(ship.coord, cur));
+                        if let Some(sm) = self.ships.get_mut(&sid) {
+                            if sm.coord != cur {
+                                sm.prev_coord = Some(sm.coord);
+                            }
+                            sm.coord = cur;
+                            if let Some(f) = next_facing {
+                                sm.facing = f;
+                            }
+                            sm.state = ShipState::Expedition {
+                                from_harbor,
+                                target_harbor_spot,
+                                path,
+                                step_index,
+                                step_progress,
+                                builders_aboard,
+                            };
+                        }
                     }
                 }
             }

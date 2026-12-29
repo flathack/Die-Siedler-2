@@ -29,8 +29,13 @@ pub struct Wildlife {
     pub id: WildlifeId,
     pub kind: WildlifeKind,
     pub coord: TileCoord,
+    #[serde(default)]
+    pub prev_coord: Option<TileCoord>,
     pub facing: Direction,
     pub move_cooldown: u8,
+    /// Verbleibende Interpolations-Ticks fuer den gleitenden Schritt von `prev_coord` nach `coord`.
+    #[serde(default)]
+    pub step_ticks_left: u8,
 }
 
 /// Sichtbares Rohstoffschild, das ein Geologe in den Boden steckt (Issue #38).

@@ -178,6 +178,38 @@ impl WorldMap {
             .find(|&d| self.neighbor(from, d) == Some(to))
     }
 
+    /// Bestimmt die naechstliegende 6-Richtungs-Blickrichtung zwischen zwei beliebigen Feldern
+    /// (exakt bei direkten Nachbarn, sonst ueber den 2D-Hex-Richtungsvektor, Issue #52).
+    pub fn facing_between(&self, from: TileCoord, to: TileCoord) -> Option<Direction> {
+        if from == to {
+            return None;
+        }
+        if let Some(exact) = self.direction_between(from, to) {
+            return Some(exact);
+        }
+        let fx = from.x as f64 + if (from.y & 1) == 1 { 0.5 } else { 0.0 };
+        let fy = from.y as f64 * 0.866_025_4;
+        let tx = to.x as f64 + if (to.y & 1) == 1 { 0.5 } else { 0.0 };
+        let ty = to.y as f64 * 0.866_025_4;
+        let dx = tx - fx;
+        let dy = ty - fy;
+        let deg = dy.atan2(dx).to_degrees();
+        let dir = if (-30.0..30.0).contains(&deg) {
+            Direction::East
+        } else if (30.0..90.0).contains(&deg) {
+            Direction::SouthEast
+        } else if (90.0..150.0).contains(&deg) {
+            Direction::SouthWest
+        } else if (-90.0..-30.0).contains(&deg) {
+            Direction::NorthEast
+        } else if (-150.0..-90.0).contains(&deg) {
+            Direction::NorthWest
+        } else {
+            Direction::West
+        };
+        Some(dir)
+    }
+
     /// Sechseck-Abstand (Manhattan-Approximation ueber Axial-Umrechnung).
     pub fn distance(a: TileCoord, b: TileCoord) -> u32 {
         let to_cube = |c: TileCoord| -> (i32, i32, i32) {

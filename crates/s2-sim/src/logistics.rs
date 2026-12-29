@@ -5,10 +5,14 @@
 //! dass niemals Waren dupliziert werden oder spurlos verschwinden.
 
 use crate::types::{
-    BuildingId, FlagId, PlayerId, RoadId, ShipId, TileCoord, WaitReason, WareId, WareKind,
-    WorkerId, WorkerKind,
+    BuildingId, Direction, FlagId, PlayerId, RoadId, ShipId, TileCoord, WaitReason, WareId,
+    WareKind, WorkerId, WorkerKind,
 };
 use serde::{Deserialize, Serialize};
+
+fn default_worker_facing() -> Direction {
+    Direction::East
+}
 
 /// Eindeutiger Aufenthaltsort einer Ware.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,6 +182,10 @@ pub struct Worker {
     pub owner: PlayerId,
     pub kind: WorkerKind,
     pub coord: TileCoord,
+    #[serde(default)]
+    pub prev_coord: Option<TileCoord>,
+    #[serde(default = "default_worker_facing")]
+    pub facing: Direction,
     pub task: WorkerTask,
     pub hp: u8,
 }

@@ -263,11 +263,16 @@ pub enum RenderEntityKind {
         carrying: Option<WareKind>,
         facing: Direction,
         anim_state: String,
+        /// Kontinuierliche Lauf-/Animationsphase (0.0..1.0) fuer mehrphasigen Schrittzyklus (#52).
+        walk_phase: f32,
+        /// Optionaler sichtbarer Arbeitseffekt: `wood_chips`, `stone_dust`, `fishing_line`, `forge_sparks`, `wheat_chaff`.
+        work_effect: Option<String>,
     },
     Wildlife {
         id: u32,
         kind: WildlifeKind,
         facing: Direction,
+        walk_phase: f32,
     },
     ResourceSign {
         kind: Option<ResourceKind>,
@@ -283,6 +288,7 @@ pub enum RenderEntityKind {
         id: u32,
         cargo_count: usize,
         sailing: bool,
+        facing: Direction,
     },
 }
 
@@ -351,6 +357,20 @@ pub struct RenderFrame {
     pub visible_object_count: usize,
 }
 
+/// Interpoliert die Weltkoordinaten einer mobilen Entitaet entlang der 3D-Hoehenlinie
+/// zwischen Quell- und Zielkachel (`t` in `0.0..=1.0`, Issue #52).
+pub fn interp_tile_world_pos(map: &WorldMap, from: TileCoord, to: TileCoord, t: f64) -> (f64, f64) {
+    let from_elev = map.tile(from).map_or(10, |tile| tile.elevation);
+    let to_elev = map.tile(to).map_or(10, |tile| tile.elevation);
+    let (x0, y0) = Camera2D::tile_world_pos(from, from_elev);
+    if from == to {
+        return (x0, y0);
+    }
+    let (x1, y1) = Camera2D::tile_world_pos(to, to_elev);
+    let alpha = t.clamp(0.0, 1.0);
+    (x0 + (x1 - x0) * alpha, y0 + (y1 - y0) * alpha)
+}
+
 /// Erzeugt den kompletten, tiefensortierten Render-Frame fuer einen bestimmten Spieler und dessen Kamera.
 /// Der Wechsel des Grafik-Backends veraendert den Spielzustand niemals!
 pub fn build_render_frame(
@@ -360,6 +380,20 @@ pub fn build_render_frame(
     backend: RenderBackendKind,
     show_build_sites: bool,
 ) -> RenderFrame {
+    build_render_frame_interpolated(sim, viewer, camera, backend, show_build_sites, 0.0)
+}
+
+/// Wie `build_render_frame`, interpoliert aber zusaetzlich alle mobilen Entitaeten (`Worker`,
+/// `Ship`, `Wildlife`) mit Sub-Tick-Fractional-Alpha (`0.0..=1.0`) entlang der 3D-Hoehenlinie (#52).
+pub fn build_render_frame_interpolated(
+    sim: &Simulation,
+    viewer: PlayerId,
+    camera: &Camera2D,
+    backend: RenderBackendKind,
+    show_build_sites: bool,
+    tick_alpha: f64,
+) -> RenderFrame {
+    let alpha = tick_alpha.clamp(0.0, 1.0);
     let palette = theme_palette(sim.map.theme);
     let (min_wx, min_wy) = camera.screen_to_world(-TILE_W * 2.0, -TILE_H * 4.0);
     let (max_wx, max_wy) = camera.screen_to_world(
@@ -605,8 +639,129 @@ pub fn build_render_frame(
         if vis == VisibilityState::Unexplored {
             continue;
         }
-        let elev = sim.map.tile(w.coord).map_or(10, |t| t.elevation);
-        let (wx, wy) = Camera2D::tile_world_pos(w.coord, elev);
+
+        // Sub-Tile-Interpolation entlang der 3D-Hoehenlinie inkl. Sub-Tick-Fractional-Alpha (#52)
+        let (from_c, to_c, sub_t, is_moving) = match &w.task {
+            WorkerTask::WalkingToWorkplace {
+                path,
+                step_index,
+                step_progress,
+                ..
+            } => {
+                let from = path.get(*step_index).copied().unwrap_or(w.coord);
+                let to = path.get(step_index + 1).copied().unwrap_or(from);
+                (from, to, (*step_progress as f64 + alpha) / 3.0, from != to)
+            }
+            WorkerTask::CarrierOnRoad {
+                road_id,
+                carrying: Some(_),
+                to_flag,
+                path_index,
+                step_progress,
+                ..
+            } => {
+                if let Some(road) = sim.roads.roads.get(road_id) {
+                    let step_cost = if road.is_donkey_road { 2.0 } else { 3.0 };
+                    let target_idx = if *to_flag == road.flag_b {
+                        road.path.len().saturating_sub(1)
+                    } else {
+                        0
+                    };
+                    let from = road.path.get(*path_index).copied().unwrap_or(w.coord);
+                    let next_idx = if *path_index < target_idx {
+                        *path_index + 1
+                    } else if *path_index > target_idx {
+                        path_index.saturating_sub(1)
+                    } else {
+                        *path_index
+                    };
+                    let to = road.path.get(next_idx).copied().unwrap_or(from);
+                    (
+                        from,
+                        to,
+                        (*step_progress as f64 + alpha) / step_cost,
+                        from != to,
+                    )
+                } else {
+                    (w.coord, w.coord, 0.0, false)
+                }
+            }
+            WorkerTask::CarrierOnRoad {
+                carrying: None,
+                returning_to_center: true,
+                ..
+            } => {
+                let from = w.prev_coord.unwrap_or(w.coord);
+                (from, w.coord, alpha, from != w.coord)
+            }
+            WorkerTask::OutdoorFieldWork {
+                stage: 0,
+                path,
+                step_index,
+                step_progress,
+                ..
+            } => {
+                let from = path.get(*step_index).copied().unwrap_or(w.coord);
+                let to = path.get(step_index + 1).copied().unwrap_or(from);
+                (from, to, (*step_progress as f64 + alpha) / 2.0, from != to)
+            }
+            WorkerTask::OutdoorFieldWork {
+                stage: 2,
+                path,
+                step_index,
+                step_progress,
+                ..
+            } => {
+                let from = path.get(*step_index).copied().unwrap_or(w.coord);
+                let to = if *step_index > 0 {
+                    path[step_index - 1]
+                } else {
+                    from
+                };
+                (from, to, (*step_progress as f64 + alpha) / 2.0, from != to)
+            }
+            WorkerTask::Attacking {
+                path,
+                step_index,
+                step_progress,
+                ..
+            }
+            | WorkerTask::ReturningHome {
+                path,
+                step_index,
+                step_progress,
+                ..
+            } => {
+                let from = path.get(*step_index).copied().unwrap_or(w.coord);
+                let to = path.get(step_index + 1).copied().unwrap_or(from);
+                (from, to, (*step_progress as f64 + alpha) / 2.0, from != to)
+            }
+            WorkerTask::GeologistSurveying {
+                remaining_ticks, ..
+            } => {
+                let from = w.prev_coord.unwrap_or(w.coord);
+                if from != w.coord && *remaining_ticks > 12 {
+                    let elapsed = (18u32.saturating_sub(*remaining_ticks)) as f64 + alpha;
+                    (from, w.coord, (elapsed / 6.0).clamp(0.0, 1.0), true)
+                } else {
+                    (w.coord, w.coord, 0.0, false)
+                }
+            }
+            WorkerTask::ScoutExploring {
+                remaining_ticks, ..
+            } => {
+                let from = w.prev_coord.unwrap_or(w.coord);
+                if from != w.coord && *remaining_ticks > 10 {
+                    let elapsed = (16u32.saturating_sub(*remaining_ticks)) as f64 + alpha;
+                    (from, w.coord, (elapsed / 6.0).clamp(0.0, 1.0), true)
+                } else {
+                    (w.coord, w.coord, 0.0, false)
+                }
+            }
+            _ => (w.coord, w.coord, 0.0, false),
+        };
+
+        let (wx, wy) = interp_tile_world_pos(&sim.map, from_c, to_c, sub_t);
         let carrying = match &w.task {
             WorkerTask::CarrierOnRoad { carrying, .. } => {
                 carrying.and_then(|wid| sim.wares.get(&wid).map(|wi| wi.kind))
@@ -620,6 +775,10 @@ pub fn build_render_frame(
             WorkerTask::CarrierOnRoad {
                 carrying: Some(_), ..
             } => "carry",
+            WorkerTask::CarrierOnRoad {
+                returning_to_center: true,
+                ..
+            } => "walk",
             WorkerTask::CarrierOnRoad { .. } => "wait",
             WorkerTask::OutdoorFieldWork {
                 stage: 1, action, ..
@@ -646,6 +805,41 @@ pub fn build_render_frame(
         }
         .to_string();
 
+        let work_effect = match &w.task {
+            WorkerTask::OutdoorFieldWork {
+                stage: 1, action, ..
+            } => match action {
+                FieldActionKind::ChopTree => Some("wood_chips".into()),
+                FieldActionKind::ChipStone => Some("stone_dust".into()),
+                FieldActionKind::CastFishingRod => Some("fishing_line".into()),
+                FieldActionKind::PlowAndHarvestWheat => Some("wheat_chaff".into()),
+                _ => None,
+            },
+            WorkerTask::GeologistSurveying { .. } => Some("stone_dust".into()),
+            WorkerTask::WorkingAtBuilding { building_id } => {
+                sim.buildings.get(building_id).and_then(|b| {
+                    if matches!(
+                        b.kind,
+                        BuildingKind::Armory
+                            | BuildingKind::Metalworks
+                            | BuildingKind::IronSmelter
+                            | BuildingKind::Mint
+                    ) {
+                        Some("forge_sparks".into())
+                    } else {
+                        None
+                    }
+                })
+            }
+            _ => None,
+        };
+
+        let walk_phase = if is_moving {
+            (((sim.tick as f64 + alpha) * 0.25 + sub_t * 0.5).fract()) as f32
+        } else {
+            (((sim.tick as f64 + alpha) * 0.15).fract()) as f32
+        };
+
         // Waren an der richtigen Stelle nur zeichnen wenn wirklich getragen
         let _ = WareLocation::Consumed;
         let color_hex = sim.players.get(&w.owner).map(|p| p.setup.color_hex.clone());
@@ -657,8 +851,10 @@ pub fn build_render_frame(
                 id: w.id,
                 kind: w.kind,
                 carrying,
-                facing: Direction::East,
+                facing: w.facing,
                 anim_state,
+                walk_phase,
+                work_effect,
             },
             owner: Some(w.owner),
             color_hex,
@@ -666,16 +862,33 @@ pub fn build_render_frame(
         });
     }
 
-    // Schiffe
+    // Schiffe (mit Sub-Tile-Interpolation & 6-Richtungs-Facing #52)
     for s in sim.ships.values() {
         let vis = sim.visibility_for(viewer, s.coord);
         if s.owner != viewer && vis != VisibilityState::Visible {
             continue;
         }
-        let elev = sim.map.tile(s.coord).map_or(6, |t| t.elevation);
-        let (wx, wy) = Camera2D::tile_world_pos(s.coord, elev);
+        let (from_c, to_c, sub_t, sailing) = match &s.state {
+            s2_sim::maritime::ShipState::IdleAtHarbor { .. } => (s.coord, s.coord, 0.0, false),
+            s2_sim::maritime::ShipState::SailingCargo {
+                path,
+                step_index,
+                step_progress,
+                ..
+            }
+            | s2_sim::maritime::ShipState::Expedition {
+                path,
+                step_index,
+                step_progress,
+                ..
+            } => {
+                let from = path.get(*step_index).copied().unwrap_or(s.coord);
+                let to = path.get(step_index + 1).copied().unwrap_or(from);
+                (from, to, (*step_progress as f64 + alpha) / 2.0, true)
+            }
+        };
+        let (wx, wy) = interp_tile_world_pos(&sim.map, from_c, to_c, sub_t);
         let color_hex = sim.players.get(&s.owner).map(|p| p.setup.color_hex.clone());
-        let sailing = !matches!(s.state, s2_sim::maritime::ShipState::IdleAtHarbor { .. });
         entities.push(RenderEntity {
             sort_y: wy + 4.5,
             world_x: wx,
@@ -684,6 +897,7 @@ pub fn build_render_frame(
                 id: s.id,
                 cargo_count: s.cargo_wares.len(),
                 sailing,
+                facing: s.facing,
             },
             owner: Some(s.owner),
             color_hex,
@@ -691,13 +905,24 @@ pub fn build_render_frame(
         });
     }
 
-    // Wildtiere (#30, #35)
+    // Wildtiere (#30, #35, #52 mit Sub-Tile-Interpolation & 6-Richtungs-Facing)
     for wl in sim.wildlife.values() {
         if sim.visibility_for(viewer, wl.coord) != VisibilityState::Visible {
             continue;
         }
-        let elev = sim.map.tile(wl.coord).map_or(10, |t| t.elevation);
-        let (wx, wy) = Camera2D::tile_world_pos(wl.coord, elev);
+        let (from_c, to_c, sub_t) = if wl.step_ticks_left > 0 {
+            let from = wl.prev_coord.unwrap_or(wl.coord);
+            let elapsed = (4u8.saturating_sub(wl.step_ticks_left)) as f64 + alpha;
+            (from, wl.coord, (elapsed / 4.0).clamp(0.0, 1.0))
+        } else {
+            (wl.coord, wl.coord, 1.0)
+        };
+        let (wx, wy) = interp_tile_world_pos(&sim.map, from_c, to_c, sub_t);
+        let walk_phase = if wl.step_ticks_left > 0 {
+            sub_t as f32
+        } else {
+            (((sim.tick as f64 + alpha) * 0.08).fract()) as f32
+        };
         entities.push(RenderEntity {
             sort_y: wy + 3.5,
             world_x: wx,
@@ -706,6 +931,7 @@ pub fn build_render_frame(
                 id: wl.id,
                 kind: wl.kind,
                 facing: wl.facing,
+                walk_phase,
             },
             owner: None,
             color_hex: None,

@@ -911,10 +911,147 @@ export function drawHdWareIcon(ctx, ware, x, y, scale) {
   ctx.restore();
 }
 
+function facingProfile(facing) {
+  const norm = String(facing || "east").toLowerCase().replaceAll("_", "");
+  switch (norm) {
+    case "west":
+      return { flip: -1, view: "side" };
+    case "northeast":
+      return { flip: 1, view: "back" };
+    case "northwest":
+      return { flip: -1, view: "back" };
+    case "southeast":
+      return { flip: 1, view: "front" };
+    case "southwest":
+      return { flip: -1, view: "front" };
+    default:
+      return { flip: 1, view: "side" };
+  }
+}
+
+function drawWorkEffects(ctx, k, sx, sy, z, flip, timeSec) {
+  const effect =
+    k.work_effect ||
+    (k.anim_state === "chop"
+      ? "wood_chips"
+      : k.anim_state === "mine_stone" || k.anim_state === "survey"
+        ? "stone_dust"
+        : k.anim_state === "fish"
+          ? "fishing_line"
+          : k.anim_state === "harvest"
+            ? "wheat_chaff"
+            : null);
+  if (!effect) return;
+
+  const cycle = (timeSec * 3.2 + k.id * 0.37) % 1;
+  ctx.save();
+
+  if (effect === "wood_chips") {
+    // Fliegende Holzspaene beim Holzhacken (#52)
+    for (let i = 0; i < 4; i++) {
+      const p = (cycle + i * 0.23) % 1;
+      const spread = (i - 1.5) * 3.5;
+      const px = sx + flip * (7 + p * 11) * z + spread * p * z;
+      const py = sy - 8 * z - Math.sin(p * Math.PI) * 9 * z + p * 4 * z;
+      ctx.fillStyle = i % 2 === 0 ? "#e6be7a" : "#b87e3c";
+      ctx.save();
+      ctx.translate(px, py);
+      ctx.rotate(p * 5 + i);
+      ctx.fillRect(-1.8 * z, -0.9 * z, 3.6 * z, 1.8 * z);
+      ctx.restore();
+    }
+  } else if (effect === "stone_dust") {
+    // Steinstaub-Woelkchen & Splitter bei Steinbruch / Geologe (#52)
+    for (let i = 0; i < 4; i++) {
+      const p = (cycle + i * 0.25) % 1;
+      const px = sx + flip * (6 + i * 2.2) * z + Math.cos(i * 2.1) * p * 5 * z;
+      const py = sy - (4 + p * 10) * z;
+      const alpha = Math.max(0, 0.65 * (1 - p));
+      ctx.fillStyle = `rgba(204, 210, 218, ${alpha.toFixed(2)})`;
+      ctx.beginPath();
+      ctx.arc(px, py, (1.8 + p * 3.6) * z, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = "#8a929c";
+    const chipP = (cycle * 1.4) % 1;
+    ctx.fillRect(
+      sx + flip * (8 + chipP * 8) * z,
+      sy - (7 + Math.sin(chipP * Math.PI) * 7) * z,
+      2 * z,
+      2 * z
+    );
+  } else if (effect === "fishing_line") {
+    // Gebogene Angelrute, Angelschnur & Schwimmer mit Wasserringen (#52)
+    const tipX = sx + flip * 16 * z;
+    const tipY = sy - 17 * z + Math.sin(timeSec * 3 + k.id) * 1.2 * z;
+    const bobberX = sx + flip * 20 * z;
+    const bobberY = sy + 2 * z + Math.sin(timeSec * 4.5 + k.id) * 1.4 * z;
+    ctx.strokeStyle = "#8c5c2e";
+    ctx.lineWidth = Math.max(1.3, 1.8 * z);
+    ctx.beginPath();
+    ctx.moveTo(sx + flip * 3 * z, sy - 11 * z);
+    ctx.quadraticCurveTo(sx + flip * 11 * z, sy - 19 * z, tipX, tipY);
+    ctx.stroke();
+
+    ctx.strokeStyle = "rgba(235, 245, 255, 0.85)";
+    ctx.lineWidth = Math.max(0.8, 1 * z);
+    ctx.beginPath();
+    ctx.moveTo(tipX, tipY);
+    ctx.lineTo(bobberX, bobberY);
+    ctx.stroke();
+
+    // Wasserringe + rot-weisser Schwimmer
+    const ringR = (2.5 + cycle * 6.5) * z;
+    ctx.strokeStyle = `rgba(210, 240, 255, ${(0.55 * (1 - cycle)).toFixed(2)})`;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.ellipse(bobberX, bobberY + 1 * z, ringR, ringR * 0.45, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.fillStyle = "#e63946";
+    ctx.beginPath();
+    ctx.arc(bobberX, bobberY, 1.8 * z, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (effect === "forge_sparks") {
+    // Gluehende Schmiedefunken bei Schmiede / Schmelze / Muenze (#52)
+    ctx.fillStyle = `rgba(255, 145, 40, ${(0.25 + 0.15 * Math.sin(timeSec * 12)).toFixed(2)})`;
+    ctx.beginPath();
+    ctx.arc(sx + flip * 4 * z, sy - 9 * z, 6 * z, 0, Math.PI * 2);
+    ctx.fill();
+    for (let i = 0; i < 5; i++) {
+      const p = (cycle + i * 0.19) % 1;
+      const ang = -Math.PI * 0.85 + i * 0.35;
+      const px = sx + flip * 4 * z + Math.cos(ang) * p * 12 * z;
+      const py = sy - 10 * z + Math.sin(ang) * p * 11 * z + p * p * 7 * z;
+      ctx.fillStyle = p < 0.45 ? "#fff4b8" : "#ff8c24";
+      ctx.beginPath();
+      ctx.arc(px, py, (1.6 - p * 0.9) * z, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else if (effect === "wheat_chaff") {
+    for (let i = 0; i < 3; i++) {
+      const p = (cycle + i * 0.31) % 1;
+      ctx.fillStyle = "#e8c456";
+      ctx.fillRect(
+        sx + flip * (5 + p * 9) * z,
+        sy - (6 + Math.sin(p * Math.PI) * 6) * z,
+        2.5 * z,
+        1.1 * z
+      );
+    }
+  }
+
+  ctx.restore();
+}
+
 export function drawHdWorker(ctx, ent, sx, sy, z, timeSec) {
   const k = ent.kind;
+  const { flip, view } = facingProfile(k.facing);
   const moving = k.anim_state === "walk" || k.anim_state === "carry" || k.anim_state === "combat";
-  const bob = moving ? Math.abs(Math.sin(timeSec * 11 + k.id)) * 2.4 * z : 0;
+  const phase = typeof k.walk_phase === "number" ? k.walk_phase : (timeSec * 2.1 + k.id * 0.17) % 1;
+  const phaseRad = phase * Math.PI * 2;
+  const stride = moving ? Math.sin(phaseRad) : 0;
+  const bob = moving ? Math.abs(Math.sin(phaseRad)) * 2.3 * z : 0;
 
   // Kontaktschatten
   ctx.fillStyle = "rgba(0, 0, 0, 0.30)";
@@ -923,154 +1060,292 @@ export function drawHdWorker(ctx, ent, sx, sy, z, timeSec) {
   ctx.fill();
 
   if (k.kind === "donkey") {
-    // 4-beiniger Packesel mit Ohren & Satteltaschen!
-    const stride = Math.sin(timeSec * 10 + k.id) * 2.2 * z;
+    // 6-Richtungs-Packesel mit 4-Bein-Trabzyklus & Satteltaschen (#52)
+    ctx.save();
+    ctx.translate(sx, sy);
+    const legA = stride * 2.6 * z;
+    const legB = -stride * 2.6 * z;
+    const bodyW = view === "side" ? 8.2 * z : 6.2 * z;
+
     ctx.strokeStyle = "#4d4a46";
     ctx.lineWidth = Math.max(1.2, 1.8 * z);
     ctx.beginPath();
-    ctx.moveTo(sx - 5 * z, sy - 4 * z);
-    ctx.lineTo(sx - 5 * z - stride, sy + 2 * z);
-    ctx.moveTo(sx + 5 * z, sy - 4 * z);
-    ctx.lineTo(sx + 5 * z + stride, sy + 2 * z);
+    ctx.moveTo(-bodyW * 0.6, -4 * z);
+    ctx.lineTo(-bodyW * 0.6 + legA, 2 * z);
+    ctx.moveTo(-bodyW * 0.2, -4 * z);
+    ctx.lineTo(-bodyW * 0.2 + legB, 2 * z);
+    ctx.moveTo(bodyW * 0.3, -4 * z);
+    ctx.lineTo(bodyW * 0.3 + legB, 2 * z);
+    ctx.moveTo(bodyW * 0.65, -4 * z);
+    ctx.lineTo(bodyW * 0.65 + legA, 2 * z);
     ctx.stroke();
 
+    // Koerper
     ctx.fillStyle = "#918c84";
     ctx.strokeStyle = "#33302c";
     ctx.lineWidth = 1.1;
     ctx.beginPath();
-    ctx.ellipse(sx, sy - 7 * z - bob * 0.4, 8 * z, 4.5 * z, 0, 0, Math.PI * 2);
+    ctx.ellipse(0, -7 * z - bob * 0.4, bodyW, 4.6 * z, 0, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
-    // Kopf + lange Ohren
+
+    // Schweif (bei Ruecken-/Seitenansicht)
+    if (view !== "front") {
+      ctx.strokeStyle = "#3e3a35";
+      ctx.beginPath();
+      ctx.moveTo(-flip * bodyW * 0.85, -7 * z - bob * 0.4);
+      ctx.lineTo(-flip * (bodyW + 2.5 * z), -3.5 * z);
+      ctx.stroke();
+    }
+
+    // Kopf & lange Ohren entsprechend Blickrichtung
+    const headX = view === "side" ? flip * 7.2 * z : flip * 2.8 * z;
+    const headY = (view === "back" ? -12.5 : -10.8) * z - bob * 0.4;
+    ctx.fillStyle = view === "back" ? "#7d7870" : "#9c978e";
     ctx.beginPath();
-    ctx.arc(sx + 7 * z, sy - 11 * z - bob * 0.4, 3.3 * z, 0, Math.PI * 2);
+    ctx.arc(headX, headY, 3.3 * z, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
+
+    ctx.strokeStyle = "#47433e";
     ctx.beginPath();
-    ctx.moveTo(sx + 6 * z, sy - 14 * z);
-    ctx.lineTo(sx + 4.5 * z, sy - 19 * z);
-    ctx.moveTo(sx + 8 * z, sy - 14 * z);
-    ctx.lineTo(sx + 9.5 * z, sy - 19 * z);
+    ctx.moveTo(headX - 1 * z, headY - 2.6 * z);
+    ctx.lineTo(headX - 2.4 * z, headY - 7.8 * z);
+    ctx.moveTo(headX + 1 * z, headY - 2.6 * z);
+    ctx.lineTo(headX + 2.4 * z, headY - 7.8 * z);
     ctx.stroke();
+
+    if (view === "front") {
+      ctx.fillStyle = "#1f1c18";
+      ctx.beginPath();
+      ctx.arc(headX - 1.1 * z, headY - 0.5 * z, 0.7 * z, 0, Math.PI * 2);
+      ctx.arc(headX + 1.1 * z, headY - 0.5 * z, 0.7 * z, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+
     if (k.carrying) {
-      drawHdWareIcon(ctx, k.carrying, sx, sy - 13 * z - bob * 0.4, z * 0.9);
+      drawHdWareIcon(ctx, k.carrying, sx, sy - 13.5 * z - bob * 0.4, z * 0.9);
     }
     return;
   }
 
-  // Beine (animierter Schritt)
-  const leg = moving ? Math.sin(timeSec * 12 + k.id) * 2.5 * z : 0;
+  // Mehrphasiger Laufzyklus (Beine mit Kniehub + dezenter Schrittstaub) (#52)
+  const legSpread = view === "side" ? 2.8 * z : 1.8 * z;
+  const legSwing = stride * legSpread;
+  const liftL = moving ? Math.max(0, Math.cos(phaseRad)) * 1.4 * z : 0;
+  const liftR = moving ? Math.max(0, -Math.cos(phaseRad)) * 1.4 * z : 0;
+
+  if (moving && Math.abs(stride) > 0.85) {
+    ctx.fillStyle = "rgba(186, 165, 132, 0.35)";
+    ctx.beginPath();
+    ctx.arc(sx - flip * 2.5 * z, sy + 1 * z, 1.8 * z, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
   ctx.strokeStyle = "#2b2016";
-  ctx.lineWidth = Math.max(1.2, 2 * z);
+  ctx.lineWidth = Math.max(1.2, 2.1 * z);
   ctx.beginPath();
-  ctx.moveTo(sx - 1.5 * z, sy - 3 * z);
-  ctx.lineTo(sx - 2 * z - leg, sy + 1.5 * z);
-  ctx.moveTo(sx + 1.5 * z, sy - 3 * z);
-  ctx.lineTo(sx + 2 * z + leg, sy + 1.5 * z);
+  ctx.moveTo(sx - 1.5 * z, sy - 3.2 * z - bob * 0.3);
+  ctx.lineTo(sx - 1.8 * z - legSwing, sy + 1.6 * z - liftL);
+  ctx.moveTo(sx + 1.5 * z, sy - 3.2 * z - bob * 0.3);
+  ctx.lineTo(sx + 1.8 * z + legSwing, sy + 1.6 * z - liftR);
   ctx.stroke();
 
-  // Tunika / Ruestung je nach Beruf
+  // Hinterer Arm (schwingt gegengleich zu den Beinen)
+  const armSwing = -stride * 2.5 * z;
+  ctx.strokeStyle = "#473524";
+  ctx.lineWidth = Math.max(1.1, 1.7 * z);
+  ctx.beginPath();
+  ctx.moveTo(sx - flip * 2.6 * z, sy - 11.2 * z - bob);
+  ctx.lineTo(sx - flip * 3.4 * z - armSwing * 0.7, sy - 6.2 * z - bob);
+  ctx.stroke();
+
+  // Tunika / Ruestung je nach Beruf & Blickrichtung (Ruecken/Profil/Front) (#52)
   const isSoldier = ["private", "private_first_class", "sergeant", "officer", "general"].includes(k.kind);
+  const torsoW = view === "side" ? 7.0 * z : 8.6 * z;
   ctx.fillStyle = isSoldier ? "#8f98a3" : ent.color_hex || "#2f6fed";
   ctx.strokeStyle = "#1a130b";
   ctx.lineWidth = 1.1;
   ctx.beginPath();
-  ctx.roundRect(sx - 4.2 * z, sy - 13.5 * z - bob, 8.4 * z, 11.5 * z, 3 * z);
+  ctx.roundRect(sx - torsoW * 0.5, sy - 13.6 * z - bob, torsoW, 11.4 * z, 2.8 * z);
   ctx.fill();
   ctx.stroke();
 
-  // Kopf
-  ctx.fillStyle = "#f2c6a0";
+  // Guertel & Ruecken-/Brust-Details
+  ctx.fillStyle = view === "back" ? "rgba(0,0,0,0.22)" : "#3d2a16";
+  ctx.fillRect(sx - torsoW * 0.48, sy - 6.8 * z - bob, torsoW * 0.96, 1.8 * z);
+  if (view === "front") {
+    ctx.fillStyle = "#e6c367";
+    ctx.fillRect(sx - 1.1 * z, sy - 6.8 * z - bob, 2.2 * z, 1.8 * z);
+  } else if (view === "back") {
+    // Schulterumhang / Rueckennaht in Rueckenansicht
+    ctx.fillStyle = "rgba(0, 0, 0, 0.18)";
+    ctx.beginPath();
+    ctx.roundRect(sx - torsoW * 0.44, sy - 13.2 * z - bob, torsoW * 0.88, 6.2 * z, 2 * z);
+    ctx.fill();
+  }
+
+  // Vorderer Arm
+  ctx.strokeStyle = "#f2c6a0";
+  ctx.lineWidth = Math.max(1.1, 1.7 * z);
   ctx.beginPath();
-  ctx.arc(sx, sy - 16.5 * z - bob, 3.8 * z, 0, Math.PI * 2);
+  ctx.moveTo(sx + flip * 2.4 * z, sy - 11.2 * z - bob);
+  ctx.lineTo(sx + flip * 3.8 * z + armSwing * 0.8, sy - 6.4 * z - bob);
+  ctx.stroke();
+
+  // Kopf + 6-Richtungs-Gesicht / Hinterkopf
+  const headX = sx + (view === "side" ? flip * 0.7 * z : 0);
+  const headY = sy - 16.6 * z - bob;
+  ctx.fillStyle = "#f2c6a0";
+  ctx.strokeStyle = "#1a130b";
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.arc(headX, headY, 3.8 * z, 0, Math.PI * 2);
   ctx.fill();
   ctx.stroke();
 
-  // Berufstypische Kopfbedeckung / Werkzeug-Animation
+  if (view === "back") {
+    // Hinterkopf mit Haaren
+    ctx.fillStyle = "#523821";
+    ctx.beginPath();
+    ctx.arc(headX, headY - 0.3 * z, 3.7 * z, Math.PI * 0.85, Math.PI * 2.15);
+    ctx.fill();
+  } else if (view === "front") {
+    // Augen & leichter Bart/Mund in Frontansicht
+    ctx.fillStyle = "#1f1812";
+    ctx.beginPath();
+    ctx.arc(headX + (flip * 0.4 - 1.2) * z, headY - 0.3 * z, 0.65 * z, 0, Math.PI * 2);
+    ctx.arc(headX + (flip * 0.4 + 1.2) * z, headY - 0.3 * z, 0.65 * z, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    // Profilansicht: Auge + Nase in Laufrichtung
+    ctx.fillStyle = "#1f1812";
+    ctx.beginPath();
+    ctx.arc(headX + flip * 1.8 * z, headY - 0.4 * z, 0.65 * z, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#523821";
+    ctx.beginPath();
+    ctx.arc(headX - flip * 0.9 * z, headY - 0.8 * z, 3.2 * z, Math.PI * 0.9, Math.PI * 1.9);
+    ctx.fill();
+  }
+
+  // Berufstypische Kopfbedeckung
   if (isSoldier) {
     ctx.fillStyle = "#c9d2db";
     ctx.beginPath();
-    ctx.arc(sx, sy - 17.5 * z - bob, 4.1 * z, Math.PI, 0);
+    ctx.arc(headX, headY - 0.9 * z, 4.1 * z, Math.PI, 0);
     ctx.fill();
-    // Rang-Helmbusch
     if (k.kind === "general" || k.kind === "officer") {
       ctx.fillStyle = "#f5c542";
-      ctx.fillRect(sx - 1.5 * z, sy - 23 * z - bob, 3 * z, 4 * z);
+      ctx.fillRect(headX - 1.5 * z, headY - 6.4 * z, 3 * z, 4 * z);
     }
   } else if (k.kind === "geologist" || k.kind === "miner") {
     ctx.fillStyle = "#d9a23b";
-    ctx.fillRect(sx - 4 * z, sy - 20 * z - bob, 8 * z, 2.5 * z);
+    ctx.fillRect(headX - 4 * z, headY - 3.5 * z, 8 * z, 2.5 * z);
   }
 
-  // Aktive Aussenarbeits-Animation (Axt schwingen, Spitzhacke, Sense, Angel, Geologe)
-  if (["chop", "mine_stone", "harvest", "survey", "fish"].includes(k.anim_state)) {
-    const swing = Math.sin(timeSec * 14 + k.id) * 0.9;
+  // Aktive Aussenarbeits-Werkzeuganimation (in Blickrichtung ausgerichtet!)
+  if (["chop", "mine_stone", "harvest", "survey"].includes(k.anim_state)) {
+    const swing = Math.sin(timeSec * 14 + k.id) * 0.95;
     ctx.save();
-    ctx.translate(sx + 4 * z, sy - 11 * z);
-    ctx.rotate(swing);
-    ctx.strokeStyle = k.anim_state === "fish" ? "#8c6239" : "#d9e0e6";
+    ctx.translate(sx + flip * 3.8 * z, sy - 11 * z);
+    ctx.rotate(flip * swing);
+    ctx.strokeStyle = "#d9e0e6";
     ctx.lineWidth = Math.max(1.5, 2 * z);
     ctx.beginPath();
     ctx.moveTo(0, 0);
-    ctx.lineTo(k.anim_state === "fish" ? 13 * z : 7 * z, -7 * z);
+    ctx.lineTo(flip * 7.5 * z, -7.5 * z);
     ctx.stroke();
     ctx.restore();
   }
 
+  // Echte Arbeits-Partikeleffekte (Holzspaene, Steinstaub, Angelschnur, Schmiedefunken) (#52)
+  drawWorkEffects(ctx, k, sx, sy, z, flip, timeSec);
+
   if (k.carrying) {
-    drawHdWareIcon(ctx, k.carrying, sx + 5.5 * z, sy - 13 * z - bob, z * 0.88);
+    const carryX = view === "back" ? sx : sx + flip * 5.2 * z;
+    const carryY = view === "back" ? sy - 14.5 * z - bob : sy - 13 * z - bob;
+    drawHdWareIcon(ctx, k.carrying, carryX, carryY, z * 0.88);
   }
 }
 
 export function drawHdWildlife(ctx, ent, sx, sy, z, timeSec) {
   const k = ent.kind;
-  const hop = Math.abs(Math.sin(timeSec * 5 + k.id)) * 2 * z;
+  const { flip, view } = facingProfile(k.facing);
+  const phase = typeof k.walk_phase === "number" ? k.walk_phase : (timeSec * 1.4 + k.id * 0.3) % 1;
+  const hop = Math.abs(Math.sin(phase * Math.PI * 2)) * 2.2 * z;
+  const bodyScaleX = view === "side" ? 1.0 : 0.78;
+
   ctx.save();
   ctx.translate(sx, sy - hop);
+  ctx.scale(flip, 1);
+
   if (k.kind === "rabbit") {
     ctx.fillStyle = "#c9b89c";
     ctx.beginPath();
-    ctx.ellipse(0, -2 * z, 4 * z, 2.8 * z, 0, 0, Math.PI * 2);
+    ctx.ellipse(0, -2 * z, 4.2 * z * bodyScaleX, 2.8 * z, 0, 0, Math.PI * 2);
     ctx.fill();
-    ctx.fillRect(-1 * z, -7 * z, 1.5 * z, 4 * z);
+    // Ohren & Stummelschwanz je nach Blickrichtung
+    ctx.fillRect(1.5 * z * bodyScaleX, -7.5 * z, 1.5 * z, 4.2 * z);
+    ctx.fillStyle = "#f2ede2";
+    ctx.beginPath();
+    ctx.arc(-3.6 * z * bodyScaleX, -2.5 * z, 1.2 * z, 0, Math.PI * 2);
+    ctx.fill();
   } else if (k.kind === "fox") {
     ctx.fillStyle = "#cc5a24";
     ctx.beginPath();
-    ctx.ellipse(0, -3 * z, 6 * z, 3 * z, 0, 0, Math.PI * 2);
+    ctx.ellipse(0, -3 * z, 6.2 * z * bodyScaleX, 3 * z, 0, 0, Math.PI * 2);
     ctx.fill();
     ctx.fillStyle = "#ffffff";
     ctx.beginPath();
-    ctx.arc(-6 * z, -3 * z, 2 * z, 0, Math.PI * 2);
+    ctx.arc(-6 * z * bodyScaleX, -3.2 * z, 2 * z, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#b84918";
+    ctx.beginPath();
+    ctx.arc(5 * z * bodyScaleX, -5.2 * z, 2.2 * z, 0, Math.PI * 2);
     ctx.fill();
   } else if (k.kind === "deer") {
     ctx.fillStyle = "#8f6138";
     ctx.beginPath();
-    ctx.ellipse(0, -6 * z, 7 * z, 3.8 * z, 0, 0, Math.PI * 2);
+    ctx.ellipse(0, -6 * z, 7 * z * bodyScaleX, 3.8 * z, 0, 0, Math.PI * 2);
     ctx.fill();
-    ctx.fillRect(4 * z, -12 * z, 2.5 * z, 6 * z);
+    ctx.fillRect(4 * z * bodyScaleX, -12 * z, 2.5 * z, 6 * z);
     ctx.strokeStyle = "#4d3218";
     ctx.lineWidth = 1.2;
     ctx.beginPath();
-    ctx.moveTo(5 * z, -12 * z);
-    ctx.lineTo(8 * z, -16 * z);
+    ctx.moveTo(5 * z * bodyScaleX, -12 * z);
+    ctx.lineTo(8 * z * bodyScaleX, -16 * z);
+    ctx.moveTo(6 * z * bodyScaleX, -14 * z);
+    ctx.lineTo(4 * z * bodyScaleX, -16.5 * z);
     ctx.stroke();
   } else if (k.kind === "duck") {
+    // Wasserring hinter schwimmender Ente
+    ctx.strokeStyle = "rgba(220, 244, 255, 0.45)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(-2 * z, 0, 5.5 * z, 0.2, Math.PI - 0.2);
+    ctx.stroke();
     ctx.fillStyle = "#f2f0e6";
     ctx.beginPath();
-    ctx.ellipse(0, -2 * z, 4.5 * z, 2.5 * z, 0, 0, Math.PI * 2);
+    ctx.ellipse(0, -2 * z, 4.5 * z * bodyScaleX, 2.5 * z, 0, 0, Math.PI * 2);
     ctx.fill();
-    ctx.fillStyle = "#e89223";
-    ctx.fillRect(4 * z, -3.5 * z, 2.5 * z, 1.5 * z);
+    if (view !== "back") {
+      ctx.fillStyle = "#e89223";
+      ctx.fillRect(3.8 * z * bodyScaleX, -3.5 * z, 2.6 * z, 1.5 * z);
+    }
   } else {
     // Schaf
     ctx.fillStyle = "#f2eee4";
     ctx.beginPath();
-    ctx.ellipse(0, -4 * z, 6 * z, 4 * z, 0, 0, Math.PI * 2);
+    ctx.ellipse(0, -4 * z, 6 * z * bodyScaleX, 4 * z, 0, 0, Math.PI * 2);
     ctx.fill();
-    ctx.fillStyle = "#2b2724";
-    ctx.beginPath();
-    ctx.arc(5.5 * z, -5 * z, 2.2 * z, 0, Math.PI * 2);
-    ctx.fill();
+    if (view !== "back") {
+      ctx.fillStyle = "#2b2724";
+      ctx.beginPath();
+      ctx.arc(5.5 * z * bodyScaleX, -5 * z, 2.2 * z, 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
   ctx.restore();
 }
@@ -1148,29 +1423,39 @@ export function drawHdDuel(ctx, ent, sx, sy, z, timeSec) {
 
 export function drawHdShip(ctx, ent, sx, sy, z, timeSec) {
   const k = ent.kind;
+  const { flip, view } = facingProfile(k.facing);
   const rock = Math.sin(timeSec * 3.2 + k.id) * 2.2 * z;
+  const hullScale = view === "side" ? 1.0 : 0.78;
+
   ctx.save();
   ctx.translate(sx, sy + rock);
-  // Bugwelle bei Fahrt
+  ctx.scale(flip, 1);
+
+  // V-foermige Bug- & Heckwelle bei Fahrt (#52)
   if (k.sailing) {
-    ctx.strokeStyle = "rgba(220, 245, 255, 0.55)";
+    ctx.strokeStyle = "rgba(220, 245, 255, 0.58)";
     ctx.lineWidth = 1.6 * z;
     ctx.beginPath();
-    ctx.arc(0, 7 * z, 16 * z, 0.2, Math.PI - 0.2);
+    ctx.moveTo(-18 * z * hullScale, 6 * z);
+    ctx.quadraticCurveTo(-28 * z * hullScale, 9 * z, -34 * z * hullScale, 4 * z);
+    ctx.moveTo(16 * z * hullScale, 6 * z);
+    ctx.quadraticCurveTo(22 * z * hullScale, 8 * z, 26 * z * hullScale, 5 * z);
     ctx.stroke();
   }
-  // Rumpf
+
+  // Rumpf (Bug rechts in lokaler Koordinatenrichtung)
   ctx.fillStyle = "#6e4422";
   ctx.strokeStyle = "#2b190b";
   ctx.lineWidth = 1.4;
   ctx.beginPath();
-  ctx.moveTo(-21 * z, 0);
-  ctx.lineTo(21 * z, 0);
-  ctx.lineTo(14 * z, 9 * z);
-  ctx.lineTo(-14 * z, 9 * z);
+  ctx.moveTo(-19 * z * hullScale, 0);
+  ctx.lineTo(22 * z * hullScale, -1 * z);
+  ctx.lineTo(15 * z * hullScale, 9 * z);
+  ctx.lineTo(-14 * z * hullScale, 9 * z);
   ctx.closePath();
   ctx.fill();
   ctx.stroke();
+
   // Mast & geblaehtes Segel mit Spielerstreifen
   ctx.strokeStyle = "#422710";
   ctx.lineWidth = 2.2 * z;
@@ -1179,16 +1464,17 @@ export function drawHdShip(ctx, ent, sx, sy, z, timeSec) {
   ctx.lineTo(0, -28 * z);
   ctx.stroke();
 
-  ctx.fillStyle = "#f7eedb";
+  const sailW = (view === "side" ? 17 : 13) * z;
+  ctx.fillStyle = view === "back" ? "#e4dac5" : "#f7eedb";
   ctx.beginPath();
   ctx.moveTo(0, -26 * z);
-  ctx.quadraticCurveTo(18 * z, -16 * z, 15 * z, -4 * z);
+  ctx.quadraticCurveTo(sailW, -16 * z, sailW * 0.85, -4 * z);
   ctx.lineTo(0, -5 * z);
   ctx.closePath();
   ctx.fill();
   ctx.stroke();
 
   ctx.fillStyle = ent.color_hex || "#2f6fed";
-  ctx.fillRect(1 * z, -17 * z, 12 * z, 4 * z);
+  ctx.fillRect(1 * z, -17 * z, sailW * 0.72, 4 * z);
   ctx.restore();
 }

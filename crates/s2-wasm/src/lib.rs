@@ -8,7 +8,8 @@ use s2_formats::{
 use s2_inventory::{InventoryInputEntry, analyze_entries};
 use s2_render::mesh::{build_dual_triangle_terrain_vertices, terrain_vertices_as_f32};
 use s2_render::{
-    Camera2D, RenderBackendKind, audit_hd_asset_pack, build_render_frame, builtin_hd_asset_manifest,
+    Camera2D, RenderBackendKind, audit_hd_asset_pack, build_render_frame_interpolated,
+    builtin_hd_asset_manifest,
 };
 use s2_sim::editor::{EditorBrush, MapEditor};
 use s2_sim::map::{StartPoint, WorldMap};
@@ -381,8 +382,10 @@ impl WasmGame {
                                 id,
                                 kind,
                                 coord: c,
+                                prev_coord: None,
                                 facing: s2_sim::types::Direction::East,
                                 move_cooldown: 12,
+                                step_ticks_left: 0,
                             },
                         );
                     }
@@ -558,14 +561,40 @@ impl WasmGame {
         serde_json::to_string(&picked).unwrap_or_else(|_| "null".into())
     }
 
+    pub fn tick_alpha(&self) -> f64 {
+        self.clock.fractional_alpha()
+    }
+
     pub fn render_frame_json(
         &self,
         viewer: PlayerId,
         slot: usize,
         show_build_sites: bool,
     ) -> String {
+        self.render_frame_with_alpha_json(
+            viewer,
+            slot,
+            show_build_sites,
+            self.clock.fractional_alpha(),
+        )
+    }
+
+    pub fn render_frame_with_alpha_json(
+        &self,
+        viewer: PlayerId,
+        slot: usize,
+        show_build_sites: bool,
+        alpha: f64,
+    ) -> String {
         let cam = &self.cameras[slot.min(1)];
-        let frame = build_render_frame(&self.sim, viewer, cam, self.backend, show_build_sites);
+        let frame = build_render_frame_interpolated(
+            &self.sim,
+            viewer,
+            cam,
+            self.backend,
+            show_build_sites,
+            alpha,
+        );
         serde_json::to_string(&frame).unwrap_or_default()
     }
 

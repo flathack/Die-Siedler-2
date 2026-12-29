@@ -238,4 +238,51 @@ test.describe("Die Siedler II · 100%-Abnahme (Chromium & Firefox)", () => {
     expect(perf.triangles).toBeGreaterThan(300);
     expect(perf.renderPrepMs).toBeLessThan(120);
   });
+
+  test("Issue #52: Stetige Sub-Tile-Interpolation (Fractional Alpha) & echte 6-Richtungs-Updates im Browser", async ({ page }) => {
+    await page.goto("/");
+    await expect(page.locator("#wasm-status")).toContainText("Rust/WASM bereit");
+    await page.click("#btn-start-demo");
+    await expect(page.locator("#game-screen")).toHaveClass(/active/);
+    await page.click("#btn-pause");
+
+    const subTileResult = await page.evaluate(() => {
+      const g = window.__S2_APP__.getGame();
+      const hud0 = JSON.parse(g.hud_snapshot_json(0));
+      const hqFlag = hud0.buildings[0].flag_id;
+      g.submit_command_json(0, JSON.stringify({ type: "place_building", kind: "woodcutter", at: { x: 8, y: 15 } }));
+      g.step_once();
+
+      const hud1 = JSON.parse(g.hud_snapshot_json(0));
+      const wc = hud1.buildings.find((b) => b.kind === "woodcutter");
+      const wcFlagCoord = hud1.flags.find((f) => f.id === wc.flag_id).coord;
+      const steps = JSON.parse(g.find_road_steps_json(0, hqFlag, wcFlagCoord.x, wcFlagCoord.y));
+      g.submit_command_json(0, JSON.stringify({ type: "build_road", from_flag: hqFlag, steps }));
+
+      let sawSubTileDelta = false;
+      const seenFacings = new Set();
+      for (let i = 0; i < 60; i++) {
+        g.step_once();
+        const f0 = JSON.parse(g.render_frame_with_alpha_json(0, 0, false, 0.0));
+        const f5 = JSON.parse(g.render_frame_with_alpha_json(0, 0, false, 0.5));
+        for (const e0 of f0.entities) {
+          if (e0.kind.entity !== "worker") continue;
+          seenFacings.add(e0.kind.facing);
+          const e5 = f5.entities.find(
+            (e) => e.kind.entity === "worker" && e.kind.id === e0.kind.id
+          );
+          if (e5 && (Math.abs(e5.world_x - e0.world_x) > 0.2 || Math.abs(e5.world_y - e0.world_y) > 0.2)) {
+            sawSubTileDelta = true;
+          }
+        }
+      }
+      return {
+        sawSubTileDelta,
+        facings: Array.from(seenFacings),
+      };
+    });
+
+    expect(subTileResult.sawSubTileDelta).toBe(true);
+    expect(subTileResult.facings.length).toBeGreaterThanOrEqual(2);
+  });
 });
