@@ -137,6 +137,15 @@ test.describe("Issue #73: Campaigns, Free Play (7 Parties), Split Screen & In-Ga
     expect(Math.abs(c1!.width - 640)).toBeLessThan(10);
     expect(Math.abs(c2!.width - 640)).toBeLessThan(10);
 
+    // Wait two animation frames and force a fresh render so headless software
+    // WebGL under heavy parallel CI load has definitely presented both viewports.
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+        )
+    );
+    await page.evaluate(() => window.__S2_DEBUG__!.renderAtTime(0));
     const before = await page.evaluate(() => window.__S2_DEBUG__!.splitSummary());
     expect(before.active).toBe(true);
     expect(before.canvas1.nonBlackRatio).toBeGreaterThan(0.85);

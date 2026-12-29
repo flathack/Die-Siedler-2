@@ -45,12 +45,28 @@ test.describe("Issue #65: Outdoor Settlers, Sub-Tile Alpha Interpolation, Scaffo
     }
     const dirs = new Set(initial.agents.map((a) => a.dir));
     expect(dirs.size).toBe(6);
-    const walkingIdx = initial.agents.findIndex((a) => a.state === "Walking");
-    expect(walkingIdx).toBeGreaterThanOrEqual(0);
+    expect(initial.agents.some((a) => a.state === "Walking")).toBe(true);
 
     // Sub-tick alpha interpolation across multiple alpha samples in a single snapshot.
+    // Pick a walking agent inside the same atomic evaluate so background rAF ticks
+    // under heavy parallel CI load cannot let it finish its edge before sampling.
     const interpolation = await page.evaluate(() => {
       const api = window.__S2_DEBUG__!;
+      const pickWalking = (snap: ReturnType<typeof api.outdoorSummary>) =>
+        snap.agents.findIndex(
+          (a) =>
+            a.state === "Walking" &&
+            (a.current[0] !== a.next[0] || a.current[1] !== a.next[1]) &&
+            a.progress_permille + a.speed_permille < 1000
+        );
+      let snap = api.outdoorSummary();
+      let walkingIdx = pickWalking(snap);
+      for (let tries = 0; tries < 25 && walkingIdx < 0; tries++) {
+        api.stepTicks(1);
+        snap = api.outdoorSummary();
+        walkingIdx = pickWalking(snap);
+      }
+      if (walkingIdx < 0) walkingIdx = 0;
       const alphas = [0, 0.25, 0.5, 0.75, 1.0];
       const samples = alphas.map((alpha) => api.outdoorAgentPositions(alpha));
       const before = api.entityInstances(0);
@@ -60,14 +76,14 @@ test.describe("Issue #65: Outdoor Settlers, Sub-Tile Alpha Interpolation, Scaffo
       for (let i = 0; i < n; i++) {
         if (Math.abs(before[i] - mid[i]) > 1e-4) entityDiff++;
       }
-      return { samples, entityDiff };
+      return { samples, entityDiff, walkingIdx };
     });
     const p0 = interpolation.samples[0];
     const p1 = interpolation.samples[1];
     const p2 = interpolation.samples[2];
     const p3 = interpolation.samples[3];
     const p4 = interpolation.samples[4];
-    const ix = walkingIdx * 6;
+    const ix = interpolation.walkingIdx * 6;
     const dist = (a: number[], b: number[]) =>
       Math.hypot(a[ix] - b[ix], a[ix + 1] - b[ix + 1]);
     expect(dist(p0, p1)).toBeGreaterThan(0.01);

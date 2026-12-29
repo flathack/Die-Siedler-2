@@ -206,23 +206,23 @@ test.describe("Issue #72: Classic Draggable/Pinnable Windows, Tile Actions, Insp
     await expect(gotoBtn).toBeVisible();
     const camBeforeGo = await page.evaluate(() => window.__S2_DEBUG__!.cameraState());
     await gotoBtn.click();
-    await page.waitForTimeout(80);
     const camAfterGo = await page.evaluate(() => window.__S2_DEBUG__!.cameraState());
     expect(camAfterGo.centerX !== camBeforeGo.centerX || camAfterGo.centerY !== camBeforeGo.centerY).toBe(true);
-    await page.waitForTimeout(120);
-    const lupeStats = await page.evaluate(() => {
-      const c = document.querySelector('[data-testid="lupe-canvas"]') as HTMLCanvasElement;
-      const ctx = c.getContext("2d")!;
-      const d = ctx.getImageData(0, 0, c.width, c.height).data;
-      let nonBlank = 0;
-      const colors = new Set<number>();
-      for (let i = 0; i < d.length; i += 4) {
-        if (d[i] + d[i + 1] + d[i + 2] > 25) nonBlank++;
-        colors.add((d[i] >> 3 << 10) | (d[i + 1] >> 3 << 5) | (d[i + 2] >> 3));
-      }
-      return { nonBlank, colors: colors.size };
-    });
-    expect(lupeStats.nonBlank).toBeGreaterThan(500);
+    const sampleLupe = () =>
+      page.evaluate(() => {
+        const c = document.querySelector('[data-testid="lupe-canvas"]') as HTMLCanvasElement;
+        const ctx = c.getContext("2d")!;
+        const d = ctx.getImageData(0, 0, c.width, c.height).data;
+        let nonBlank = 0;
+        const colors = new Set<number>();
+        for (let i = 0; i < d.length; i += 4) {
+          if (d[i] + d[i + 1] + d[i + 2] > 25) nonBlank++;
+          colors.add((d[i] >> 3 << 10) | (d[i + 1] >> 3 << 5) | (d[i + 2] >> 3));
+        }
+        return { nonBlank, colors: colors.size };
+      });
+    await expect.poll(async () => (await sampleLupe()).nonBlank, { timeout: 5000 }).toBeGreaterThan(500);
+    const lupeStats = await sampleLupe();
     expect(lupeStats.colors).toBeGreaterThan(6);
 
     expect(consoleErrors).toEqual([]);

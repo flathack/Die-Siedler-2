@@ -1191,6 +1191,7 @@ async function bootstrap(): Promise<void> {
   let lastRoadKey = "";
 
   const renderNow = (alpha: number, timeSec: number, dtParticleSec = 0.033) => {
+    if (splitMode) syncViewport();
     const roadKey = `${engine.map_title()}_${engine.road_count()}_${engine.donkey_road_count()}_${engine.flag_count()}`;
     if (roadKey !== lastRoadKey) {
       renderer.uploadRoads(engine.road_vertices());
