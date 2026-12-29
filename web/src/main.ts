@@ -1,10 +1,16 @@
 import { LocalAssetManifest, LocalGoldAssetStore } from "./asset-store";
 import { S2SoundEffect, SpatialAudioEngine, SpatialAudioEventLog } from "./audio";
+import { AtlasCoverageReport, verifyHdAtlasCoverage } from "./hd-sprite-atlas";
 import { CycleRangeSpec } from "./hd-terrain-textures";
+import { ParticleSystem, ParticleTelemetry, S2ParticleCategory } from "./particles";
 import initWasm, {
   WasmGameEngine,
+  wasm_build_clean_bob_sample,
+  wasm_build_clean_lst_sample,
   wasm_build_clean_wld_sample,
+  wasm_decode_bob_frame_rgba,
   wasm_decode_iff_indexed_atlas,
+  wasm_decode_lst_sprite_rgba,
   wasm_decode_xmidi_json,
   wasm_extract_sound_lst_pcm,
   wasm_golden_10k_hash_hex,
@@ -263,6 +269,29 @@ export interface S2DebugApi {
   loadCatapultAmmo: (buildingId: number, count: number) => boolean;
   borderStoneAt: (x: number, y: number) => boolean;
   visibilityLevelAt: (player: number, x: number, y: number) => number;
+  verifySpriteAtlasCoverage: () => AtlasCoverageReport;
+  particleTelemetry: () => ParticleTelemetry;
+  stepParticles: (dtSec: number) => ParticleTelemetry;
+  spawnParticleBurst: (
+    category: S2ParticleCategory,
+    worldX: number,
+    worldY: number,
+    count?: number
+  ) => number;
+  spawnShowcaseScene: () => number;
+  clearShowcaseScene: () => void;
+  importedOriginalSpriteCount: () => number;
+  buildSampleLst: () => Uint8Array;
+  buildSampleBob: () => Uint8Array;
+  importOriginalLstSprite: (
+    lstBytes: Uint8Array,
+    itemIndex: number,
+    hdLayer: number,
+    cellIndex: number,
+    cellPx: 64 | 128
+  ) => boolean;
+  importOriginalBobFrames: (bobBytes: Uint8Array, groupId: number, profId: number) => number;
+  decodeLstSpritePlayerDiff: (lstBytes: Uint8Array, itemIndex: number) => number;
   sampleCanvasStats: () => CanvasSampleStats;
   buildSampleWld: (title: string, width: number, height: number) => Uint8Array;
   importLocalAssets: (
@@ -288,6 +317,7 @@ async function bootstrap(): Promise<void> {
 
   const renderer = new WebGl2Renderer(canvas);
   const audio = new SpatialAudioEngine();
+  const particles = new ParticleSystem();
   let engine = new WasmGameEngine(64, 64, 0x4c45_5232, 0x5345_5454);
   const assetStore = new LocalGoldAssetStore((name, bytes) =>
     wasm_inspect_asset_bytes(name, bytes)
@@ -402,7 +432,112 @@ async function bootstrap(): Promise<void> {
         }
       }
     }
+
+    // If local .BOB / .LST sprite archives exist in IndexedDB, decode & populate Layer 8 for Original 1.51 xBRZ mode!
+    if (renderer.importedOriginalSpriteCount() === 0) {
+      for (const bobPath of ["DATA/BOBS/CARRIER.BOB", "CARRIER.BOB"]) {
+        const bobBytes = await assetStore.loadAssetBytes(bobPath);
+        if (bobBytes) {
+          importBobProfessionFrames(bobBytes, 0, 25); // Carrier = Profession 25
+          break;
+        }
+      }
+      for (const jobsPath of ["DATA/BOBS/JOBS.BOB", "JOBS.BOB"]) {
+        const jobsBytes = await assetStore.loadAssetBytes(jobsPath);
+        if (jobsBytes) {
+          for (let prof = 0; prof < 10; prof++) {
+            importBobProfessionFrames(jobsBytes, prof, prof);
+          }
+          break;
+        }
+      }
+      const nationBobs: ReadonlyArray<[number, string[]]> = [
+        [0, ["DATA/CBOB/ROM_BOBS.LST", "ROM_BOBS.LST"]],
+        [1, ["DATA/CBOB/VIK_BOBS.LST", "VIK_BOBS.LST"]],
+        [2, ["DATA/CBOB/AFR_BOBS.LST", "AFR_BOBS.LST"]],
+        [3, ["DATA/CBOB/JAP_BOBS.LST", "JAP_BOBS.LST"]],
+      ];
+      for (const [nationLayer, candidates] of nationBobs) {
+        for (const lstPath of candidates) {
+          const lstBytes = await assetStore.loadAssetBytes(lstPath);
+          if (lstBytes) {
+            for (let slot = 0; slot < 32; slot++) {
+              tryImportLstSprite(lstBytes, slot, nationLayer, slot, 128);
+            }
+            break;
+          }
+        }
+      }
+    }
     return manifest;
+  };
+
+  let cachedImportedPaletteRgb = new Uint8Array(0);
+
+  const tryImportLstSprite = (
+    lstBytes: Uint8Array,
+    itemIndex: number,
+    hdLayer: number,
+    cellIndex: number,
+    cellPx: 64 | 128
+  ): boolean => {
+    try {
+      const spr = wasm_decode_lst_sprite_rgba(lstBytes, itemIndex, cachedImportedPaletteRgb, 255);
+      const ok = renderer.uploadOriginalSpriteToSlot(
+        hdLayer,
+        cellIndex,
+        cellPx,
+        spr.width(),
+        spr.height(),
+        spr.rgba()
+      );
+      spr.free();
+      return ok;
+    } catch {
+      return false;
+    }
+  };
+
+  const importBobProfessionFrames = (
+    bobBytes: Uint8Array,
+    groupId: number,
+    profId: number
+  ): number => {
+    const hdLayer = profId < 10 ? 4 : profId < 20 ? 5 : 6;
+    const localP = profId < 10 ? profId : profId < 20 ? profId - 10 : profId - 20;
+    let uploaded = 0;
+    for (let dir = 0; dir < 6; dir++) {
+      for (let f = 0; f < 4; f++) {
+        try {
+          const spr = wasm_decode_bob_frame_rgba(
+            bobBytes,
+            groupId,
+            false,
+            dir,
+            f * 2,
+            cachedImportedPaletteRgb,
+            255
+          );
+          const cellIndex = localP * 24 + dir * 4 + f;
+          if (
+            renderer.uploadOriginalSpriteToSlot(
+              hdLayer,
+              cellIndex,
+              64,
+              spr.width(),
+              spr.height(),
+              spr.rgba()
+            )
+          ) {
+            uploaded++;
+          }
+          spr.free();
+        } catch {
+          // Skip out-of-range group frame
+        }
+      }
+    }
+    return uploaded;
   };
 
   const tryUploadDecodedLbm = (lbmBytes: Uint8Array): boolean => {
@@ -418,12 +553,14 @@ async function bootstrap(): Promise<void> {
           flags: rawRanges[i + 3],
         });
       }
+      const palBytes = decoded.palette_rgb();
+      cachedImportedPaletteRgb = new Uint8Array(palBytes);
       renderer.uploadOriginalIndexedAtlas(
         {
           width: decoded.width(),
           height: decoded.height(),
           pixels: decoded.pixels(),
-          basePaletteRgb: decoded.palette_rgb(),
+          basePaletteRgb: palBytes,
           cycleRanges,
         },
         true
@@ -587,15 +724,23 @@ async function bootstrap(): Promise<void> {
   const tickMs = engine.sim_tick_ms();
   let accumulatorMs = 0;
   let lastFrameTime = performance.now();
+  let lastParticleStepSec = 0;
 
-  const renderNow = (alpha: number, timeSec: number) => {
+  const renderNow = (alpha: number, timeSec: number, dtParticleSec = 0.033) => {
     renderer.uploadRoads(engine.road_vertices());
     const cam = engine.camera_state();
     const entities = engine.entity_instances(alpha);
-    renderer.renderFrame(cam[0], cam[1], cam[2], cam[3], cam[4], entities, timeSec);
+    const emitters = engine.particle_emitters();
+    const particleBuf = particles.stepAndBuildBuffer(emitters, dtParticleSec);
+    lastParticleStepSec = timeSec;
+    void lastParticleStepSec;
+    renderer.renderFrame(cam[0], cam[1], cam[2], cam[3], cam[4], entities, timeSec, particleBuf);
   };
 
-  renderNow(0, 0);
+  // Pre-warm initial chimney smoke & HQ courtyard sparks so boot frame already displays atmosphere!
+  particles.stepAndBuildBuffer(engine.particle_emitters(), 0.25);
+  particles.stepAndBuildBuffer(engine.particle_emitters(), 0.25);
+  renderNow(0, 0, 0.1);
   syncHudText();
 
   const readSiteSummary = (): SiteSummary => {
@@ -752,6 +897,98 @@ async function bootstrap(): Promise<void> {
     borderStoneAt: (x: number, y: number) => engine.border_stone_at(x, y),
     visibilityLevelAt: (player: number, x: number, y: number) =>
       engine.visibility_level_at(player, x, y),
+    verifySpriteAtlasCoverage: () => verifyHdAtlasCoverage(renderer.getHdSpriteAtlasData()),
+    particleTelemetry: () => particles.telemetry(),
+    stepParticles: (dtSec: number) => {
+      const steps = Math.max(1, Math.ceil(dtSec / 0.05));
+      const subDt = dtSec / steps;
+      const emitters = engine.particle_emitters();
+      let buf: Float32Array = new Float32Array(0);
+      for (let i = 0; i < steps; i++) {
+        buf = particles.stepAndBuildBuffer(emitters, subDt);
+      }
+      const cam = engine.camera_state();
+      renderer.renderFrame(
+        cam[0],
+        cam[1],
+        cam[2],
+        cam[3],
+        cam[4],
+        engine.entity_instances(0),
+        performance.now() * 0.001,
+        buf
+      );
+      return particles.telemetry();
+    },
+    spawnParticleBurst: (
+      category: S2ParticleCategory,
+      worldX: number,
+      worldY: number,
+      count = 14
+    ) => {
+      const spawned = particles.spawnBurst(category, worldX, worldY, count);
+      renderNow(0, performance.now() * 0.001, 0.016);
+      return spawned;
+    },
+    spawnShowcaseScene: () => {
+      engine.clear_showcase_props();
+      const cam = engine.camera_state();
+      const center = engine.pick_screen_node(cam[3] * 0.5, cam[4] * 0.5);
+      const cx = Math.max(8, Math.min(engine.map_width() - 8, center[0]));
+      const cy = Math.max(8, Math.min(engine.map_height() - 8, center[1]));
+
+      // Showcase all 4 Nations' buildings (Smith, Sawmill/Quarry, Mill, Fortress), 4 construction stages, and a smoking ruin!
+      engine.spawn_showcase_building(cx - 2, cy - 1, 0, 24, 4, 0); // Roman Smith (sparks + chimney smoke)
+      engine.spawn_showcase_building(cx + 2, cy - 1, 1, 5, 4, 1);  // Viking Sawmill (wood chips + waterwheel)
+      engine.spawn_showcase_building(cx - 2, cy + 2, 2, 6, 4, 2);  // Nubian Quarry (stone dust)
+      engine.spawn_showcase_building(cx + 2, cy + 2, 3, 10, 4, 3); // Asian Windmill (rotating sails)
+      engine.spawn_showcase_building(cx, cy + 3, 0, 30, 5, 2);     // Smoking Fortress Ruin (ruin smoke)
+      for (let st = 0; st < 4; st++) {
+        engine.spawn_showcase_building(cx - 3 + st * 2, cy - 3, st, 9, st, st); // 4 Construction stages
+      }
+      // Showcase all 5 Soldier Ranks (`Gefreiter` .. `General`)
+      for (let r = 0; r < 5; r++) {
+        engine.spawn_showcase_soldier(cx - 2 + r, cy + 1, r, r % 6, r % 4);
+      }
+      // Showcase Transport Ship, Geologist Resource Sign & Ripe Grain Field
+      engine.spawn_showcase_ship(cx + 3, cy, 3, 0);
+      engine.spawn_showcase_sign(cx - 1, cy, 8); // Gold Large
+      engine.spawn_showcase_crop(cx + 1, cy, 2); // Ripe golden grain
+
+      const emitters = engine.particle_emitters();
+      for (let i = 0; i < 12; i++) {
+        particles.stepAndBuildBuffer(emitters, 0.08);
+      }
+      renderNow(0, performance.now() * 0.001, 0.04);
+      return engine.entity_instances(0).length / 10;
+    },
+    clearShowcaseScene: () => {
+      engine.clear_showcase_props();
+      particles.clear();
+      renderNow(0, performance.now() * 0.001, 0.016);
+    },
+    importedOriginalSpriteCount: () => renderer.importedOriginalSpriteCount(),
+    buildSampleLst: () => wasm_build_clean_lst_sample(),
+    buildSampleBob: () => wasm_build_clean_bob_sample(),
+    importOriginalLstSprite: (lstBytes, itemIndex, hdLayer, cellIndex, cellPx) =>
+      tryImportLstSprite(lstBytes, itemIndex, hdLayer, cellIndex, cellPx),
+    importOriginalBobFrames: (bobBytes, groupId, profId) =>
+      importBobProfessionFrames(bobBytes, groupId, profId),
+    decodeLstSpritePlayerDiff: (lstBytes: Uint8Array, itemIndex: number) => {
+      const s0 = wasm_decode_lst_sprite_rgba(lstBytes, itemIndex, new Uint8Array(0), 0);
+      const s1 = wasm_decode_lst_sprite_rgba(lstBytes, itemIndex, new Uint8Array(0), 1);
+      const a = s0.rgba();
+      const b = s1.rgba();
+      let diffPixels = 0;
+      for (let i = 0; i + 3 < a.length; i += 4) {
+        if (a[i] !== b[i] || a[i + 1] !== b[i + 1] || a[i + 2] !== b[i + 2]) {
+          diffPixels++;
+        }
+      }
+      s0.free();
+      s1.free();
+      return diffPixels;
+    },
     sampleCanvasStats: () => renderer.sampleCanvasStats(),
     buildSampleWld: (title: string, width: number, height: number) =>
       wasm_build_clean_wld_sample(title, width, height),
@@ -781,7 +1018,7 @@ async function bootstrap(): Promise<void> {
     }
 
     const alpha = accumulatorMs / tickMs;
-    renderNow(alpha, now * 0.001);
+    renderNow(alpha, now * 0.001, dt * 0.001);
 
     if (stepped) {
       syncHudText();

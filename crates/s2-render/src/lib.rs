@@ -3,9 +3,19 @@
 //! cursor-anchored camera math, exact 3D height barycentric ray-triangle picking,
 //! and sub-tick (`alpha`) entity interpolation.
 
+pub mod atlas;
+
+use atlas::{
+    ParticleKind, RenderBuildingKind, RenderConstructionStage, RenderCropStage, RenderFlagKind,
+    RenderProfession, RenderSignKind, RenderSoldierRank, SpriteQuadSpec, animal_sprite,
+    border_stone_sprite, building_animated_overlay, building_site_sprite, building_sprite,
+    crop_field_sprite, donkey_sprite, falling_tree_sprite, flag_sprite, geologist_sign_sprite,
+    granite_sprite, profession_sprite, rowboat_sprite, soldier_sprite, transport_ship_sprite,
+    tree_sprite, ware_sprite,
+};
 use s2_sim::{
-    BiomeKind, BuildingSite, HexDir, HexNode, PlacementClass, RoadAgent, RoadAgentKind,
-    RoadAgentTask, RoadKind, SimWorld, step_toroidal,
+    AgentState, BiomeKind, DepositSize, HexDir, HexNode, Nation, OutdoorRole, RoadAgent,
+    RoadAgentKind, RoadAgentTask, RoadKind, SignResource, SimWorld, step_toroidal,
 };
 use serde::{Deserialize, Serialize};
 
@@ -18,8 +28,51 @@ pub const ELEVATION_PX: f32 = 5.5;
 pub const TERRAIN_VERTEX_FLOATS: usize = 14;
 
 /// Number of `f32` attributes per entity sprite instance:
-/// `[x, y, kind_id, variant_id, dir_id, nation_or_player, scale]`
-pub const ENTITY_INSTANCE_FLOATS: usize = 7;
+/// `[world_x, world_y, draw_w, draw_h, anchor_y, atlas_layer, uv_x, uv_y, uv_size, owner_player]`
+pub const ENTITY_INSTANCE_FLOATS: usize = 10;
+
+/// Number of `f32` attributes per active particle emitter source:
+/// `[world_x, world_y, kind_id, intensity]`
+pub const PARTICLE_EMITTER_FLOATS: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShowcasePropKind {
+    Building {
+        nation: Nation,
+        kind: RenderBuildingKind,
+        stage: RenderConstructionStage,
+        owner: u8,
+    },
+    Profession {
+        prof: RenderProfession,
+        dir: HexDir,
+        owner: u8,
+    },
+    Soldier {
+        rank: RenderSoldierRank,
+        dir: HexDir,
+        owner: u8,
+    },
+    TransportShip {
+        dir: HexDir,
+        owner: u8,
+    },
+    GeologistSign {
+        sign: RenderSignKind,
+    },
+    CropField {
+        stage: RenderCropStage,
+    },
+    FallingTree {
+        frame: u8,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShowcaseProp {
+    pub node: HexNode,
+    pub kind: ShowcasePropKind,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PickedTerrainHit {
@@ -597,62 +650,459 @@ pub fn build_road_mesh(world: &SimWorld) -> Vec<f32> {
     out
 }
 
-/// Builds sub-tick interpolated sprite instances (`alpha` in `0.0..=1.0`) for trees, granite,
-/// optional building-site overlay icons, flags, HQs, critters, ware bundles, and road carriers.
+#[derive(Clone, Copy)]
+struct DepthSortedSprite {
+    sort_y: f32,
+    z_bias: i16,
+    world_x: f32,
+    world_y: f32,
+    spec: SpriteQuadSpec,
+    owner_player: f32,
+}
+
+#[inline]
+fn push_sorted(
+    list: &mut Vec<DepthSortedSprite>,
+    world_x: f32,
+    world_y: f32,
+    z_bias: i16,
+    spec: SpriteQuadSpec,
+    owner_player: f32,
+) {
+    list.push(DepthSortedSprite {
+        sort_y: world_y,
+        z_bias,
+        world_x,
+        world_y,
+        spec,
+        owner_player,
+    });
+}
+
+#[inline]
+fn tree_species_for_node(world: &SimWorld, x: u16, y: u16) -> u8 {
+    let idx = (y as usize) * (world.width as usize) + (x as usize);
+    let biome = world.tri_up[idx];
+    let hash = ((x as u32).wrapping_mul(73) ^ (y as u32).wrapping_mul(193)) as u8;
+    match biome {
+        BiomeKind::SandBeach => 5, // Palm
+        BiomeKind::MountainMeadow | BiomeKind::MountainRock | BiomeKind::SnowPeak => {
+            2 + (hash & 1) // Pine / Fir
+        }
+        BiomeKind::Swamp | BiomeKind::Lava => 7, // Deadwood
+        BiomeKind::Steppe => 4,                  // Cypress
+        BiomeKind::FlowerMeadow => {
+            if (hash & 3) == 0 {
+                6 // Cherry blossom
+            } else {
+                hash & 1 // Oak / Birch
+            }
+        }
+        _ => hash % 4,
+    }
+}
+
+#[inline]
+fn map_outdoor_role(role: OutdoorRole) -> RenderProfession {
+    match role {
+        OutdoorRole::Planierer => RenderProfession::Planner,
+        OutdoorRole::Bauarbeiter => RenderProfession::Builder,
+        OutdoorRole::Foerster => RenderProfession::Forester,
+        OutdoorRole::Holzfeller => RenderProfession::Lumberjack,
+        OutdoorRole::Bauer => RenderProfession::Farmer,
+        OutdoorRole::Steinmetz => RenderProfession::Stonecutter,
+        OutdoorRole::Fischer => RenderProfession::Fisherman,
+        OutdoorRole::Jaeger => RenderProfession::Hunter,
+        OutdoorRole::Geologe => RenderProfession::Geologist,
+        OutdoorRole::Kundschafter => RenderProfession::Scout,
+    }
+}
+
+#[inline]
+fn map_sign_kind(resource: SignResource, size: DepositSize) -> RenderSignKind {
+    if resource == SignResource::Empty || size == DepositSize::Empty {
+        return RenderSignKind::Empty;
+    }
+    let res_idx = (resource as u8).saturating_sub(1).min(4);
+    let size_idx = (size as u8).saturating_sub(1).min(2);
+    RenderSignKind::from_u8(res_idx * 3 + size_idx)
+}
+
+#[inline]
+fn resolve_player_nation(world: &SimWorld, player: u8) -> Nation {
+    if let Some(p) = world.economy.player(player) {
+        return p.nation;
+    }
+    world
+        .hq_nodes
+        .iter()
+        .find(|&&(pid, _, _)| pid == player)
+        .map(|&(_, n, _)| n)
+        .unwrap_or(Nation::Romans)
+}
+
+/// Builds sub-tick interpolated, Y-sorted HD sprite instances (`alpha` in `0.0..=1.0`).
 pub fn build_entity_instances(world: &SimWorld, alpha: f32, show_building_sites: bool) -> Vec<f32> {
+    build_entity_instances_with_props(world, alpha, show_building_sites, &[])
+}
+
+/// Builds sub-tick interpolated, Y-sorted HD sprite instances including optional world/showcase props.
+pub fn build_entity_instances_with_props(
+    world: &SimWorld,
+    alpha: f32,
+    show_building_sites: bool,
+    props: &[ShowcaseProp],
+) -> Vec<f32> {
     let a = alpha.clamp(0.0, 1.0);
+    let anim_tick = (world.tick as f32) + a;
+    let global_frame4 = ((anim_tick * 0.35) as u8) & 3;
     let w = world.width;
     let h = world.height;
-    let mut out = Vec::new();
+    let mut sprites: Vec<DepthSortedSprite> = Vec::with_capacity(1280);
 
     if show_building_sites {
         for y in 1..(h - 1) {
             for x in 1..(w - 1) {
                 let idx = (y as usize) * (w as usize) + (x as usize);
-                let site = world.building_sites[idx];
-                if site != BuildingSite::None {
+                if let Some(spec) = building_site_sprite(world.building_sites[idx]) {
                     let pos = node_world_pos(x, y, world.heights[idx]);
-                    out.extend_from_slice(&[pos.0, pos.1, 6.0, site as u8 as f32, 0.0, 0.0, 1.0]);
+                    push_sorted(&mut sprites, pos.0, pos.1, -50, spec, -1.0);
                 }
             }
         }
     }
 
-    for y in 1..(h - 1) {
-        for x in 1..(w - 1) {
+    // Grain fields lie flat on farmland beneath workers
+    for field in &world.outdoor.fields {
+        if field.node.x >= w || field.node.y >= h {
+            continue;
+        }
+        let idx = field.node.index(w);
+        let pos = node_world_pos(field.node.x, field.node.y, world.heights[idx]);
+        push_sorted(
+            &mut sprites,
+            pos.0,
+            pos.1,
+            -25,
+            crop_field_sprite(RenderCropStage::from_u8(field.stage)),
+            -1.0,
+        );
+    }
+
+    for y in 0..h {
+        for x in 0..w {
             let idx = (y as usize) * (w as usize) + (x as usize);
+            let pos = node_world_pos(x, y, world.heights[idx]);
+
+            if world.border_stones[idx]
+                && let Some(owner) = world.territory_owner.get(idx).copied().flatten()
+            {
+                let nation = resolve_player_nation(world, owner);
+                let coastal = compute_shoreline_foam_factor(world, HexNode::new(x, y)) > 0.5;
+                push_sorted(
+                    &mut sprites,
+                    pos.0,
+                    pos.1,
+                    -10,
+                    border_stone_sprite(nation, coastal),
+                    owner as f32,
+                );
+            }
+
+            if x == 0 || y == 0 || x + 1 >= w || y + 1 >= h {
+                continue;
+            }
+
             let age = world.tree_age[idx];
             if age > 0 {
-                let pos = node_world_pos(x, y, world.heights[idx]);
-                let scale = 0.55 + (age as f32) * 0.14;
-                out.extend_from_slice(&[pos.0, pos.1, 1.0, age as f32, 0.0, 0.0, scale]);
+                let species = tree_species_for_node(world, x, y);
+                push_sorted(
+                    &mut sprites,
+                    pos.0,
+                    pos.1,
+                    0,
+                    tree_sprite(species, age),
+                    -1.0,
+                );
             }
+
             let gran = world.granite[idx];
             if gran > 0 {
-                let pos = node_world_pos(x, y, world.heights[idx]);
-                let scale = 0.65 + (gran.min(6) as f32) * 0.08;
-                out.extend_from_slice(&[pos.0, pos.1, 5.0, gran as f32, 0.0, 0.0, scale]);
+                push_sorted(&mut sprites, pos.0, pos.1, 0, granite_sprite(gran), -1.0);
             }
+
             if world.flags[idx] {
-                let pos = node_world_pos(x, y, world.heights[idx]);
-                out.extend_from_slice(&[pos.0, pos.1, 2.0, 0.0, 0.0, 0.0, 1.0]);
+                let owner = world
+                    .logistics
+                    .flag_id_at_node(HexNode::new(x, y))
+                    .and_then(|fid| world.logistics.flags.get(&fid))
+                    .map(|f| f.owner)
+                    .or_else(|| world.territory_owner.get(idx).copied().flatten())
+                    .unwrap_or(0);
+                let is_hq_flag = world.hq_nodes.iter().any(|&(_, _, hq)| {
+                    step_toroidal(hq, HexDir::SouthEast, w, h) == HexNode::new(x, y)
+                });
+                let kind = if is_hq_flag {
+                    RenderFlagKind::Main
+                } else if world.harbor_spots[idx] {
+                    RenderFlagKind::Harbor
+                } else {
+                    RenderFlagKind::Normal
+                };
+                let phase = (((anim_tick * 0.45) as u32)
+                    .wrapping_add((x as u32) * 3 + (y as u32) * 5))
+                    as u8
+                    & 3;
+                push_sorted(
+                    &mut sprites,
+                    pos.0,
+                    pos.1,
+                    5,
+                    flag_sprite(kind, phase),
+                    owner as f32,
+                );
             }
         }
     }
 
-    for &(pid, nation, node) in &world.hq_nodes {
-        let pos = node_world_pos(node.x, node.y, world.heights[node.index(w)]);
-        out.extend_from_slice(&[
+    // Falling trees felled by lumberjacks
+    for ft in &world.outdoor.falling_trees {
+        if ft.node.x >= w || ft.node.y >= h {
+            continue;
+        }
+        let idx = ft.node.index(w);
+        let pos = node_world_pos(ft.node.x, ft.node.y, world.heights[idx]);
+        let total = ft.total_ticks.max(1) as f32;
+        let elapsed = (ft.total_ticks.saturating_sub(ft.ticks_left)) as f32 + a;
+        let frame = (((elapsed / total) * 4.0).floor() as u8).min(3);
+        push_sorted(
+            &mut sprites,
             pos.0,
             pos.1,
-            3.0,
-            nation as u8 as f32,
-            0.0,
-            pid as f32,
-            1.25,
-        ]);
+            3,
+            falling_tree_sprite(frame),
+            -1.0,
+        );
     }
 
+    // Geologist resource signs
+    for sign in &world.outdoor.signs {
+        if sign.node.x >= w || sign.node.y >= h {
+            continue;
+        }
+        let idx = sign.node.index(w);
+        let pos = node_world_pos(sign.node.x, sign.node.y, world.heights[idx]);
+        push_sorted(
+            &mut sprites,
+            pos.0,
+            pos.1,
+            6,
+            geologist_sign_sprite(map_sign_kind(sign.resource, sign.size)),
+            -1.0,
+        );
+    }
+
+    let player0_view = world
+        .military
+        .views
+        .first()
+        .filter(|v| v.levels.len() == (w as usize) * (h as usize));
+
+    // Standalone HQ nodes when economy demo has not replaced HQs with Economy::buildings
+    for &(pid, nation, node) in &world.hq_nodes {
+        let already_in_economy = world.economy.buildings.iter().any(|b| b.node == node);
+        if already_in_economy {
+            continue;
+        }
+        let pos = node_world_pos(node.x, node.y, world.heights[node.index(w)]);
+        let spec = building_sprite(
+            nation,
+            RenderBuildingKind::Headquarters,
+            RenderConstructionStage::Finished,
+        );
+        push_sorted(&mut sprites, pos.0, pos.1, 10, spec, pid as f32);
+    }
+
+    // All 32 Economy & Military buildings across all 4 Nations + 4 Construction Stages
+    for b in &world.economy.buildings {
+        if b.node.x >= w || b.node.y >= h {
+            continue;
+        }
+        let idx = b.node.index(w);
+        if let Some(view) = player0_view
+            && b.player != 0
+            && view.levels[idx] != 2
+        {
+            continue;
+        }
+        let pos = node_world_pos(b.node.x, b.node.y, world.heights[idx]);
+        let nation = resolve_player_nation(world, b.player);
+        let kind =
+            RenderBuildingKind::from_u8(b.kind as u8).unwrap_or(RenderBuildingKind::Headquarters);
+        let stage = if b.built {
+            RenderConstructionStage::Finished
+        } else {
+            RenderConstructionStage::from_u8(b.scaffold_stage().saturating_sub(1).min(3))
+        };
+        push_sorted(
+            &mut sprites,
+            pos.0,
+            pos.1,
+            10,
+            building_sprite(nation, kind, stage),
+            b.player as f32,
+        );
+        if b.built
+            && let Some(ov) = building_animated_overlay(nation, kind, global_frame4)
+        {
+            push_sorted(&mut sprites, pos.0, pos.1, 11, ov, b.player as f32);
+        }
+    }
+
+    // Fog-of-war frozen ghost buildings remembered in explored (halbschatten) areas (`owner_player <= -10.0`)
+    if let Some(view) = player0_view {
+        for mem in view.remembered.values() {
+            if mem.owner == 0 || mem.node.x >= w || mem.node.y >= h {
+                continue;
+            }
+            let idx = mem.node.index(w);
+            if view.levels[idx] != 1 {
+                continue;
+            }
+            let pos = node_world_pos(mem.node.x, mem.node.y, world.heights[idx]);
+            let nation = resolve_player_nation(world, mem.owner);
+            let kind = RenderBuildingKind::from_u8(mem.kind as u8)
+                .unwrap_or(RenderBuildingKind::Guardhouse);
+            let stage = if mem.built {
+                RenderConstructionStage::Finished
+            } else {
+                RenderConstructionStage::Stage2
+            };
+            push_sorted(
+                &mut sprites,
+                pos.0,
+                pos.1,
+                9,
+                building_sprite(nation, kind, stage),
+                -(mem.owner as f32 + 10.0),
+            );
+        }
+    }
+
+    // Smoking ruins of razed buildings
+    for ruin in &world.military.ruins {
+        if ruin.node.x >= w || ruin.node.y >= h {
+            continue;
+        }
+        let idx = ruin.node.index(w);
+        let pos = node_world_pos(ruin.node.x, ruin.node.y, world.heights[idx]);
+        let nation = resolve_player_nation(world, ruin.former_owner);
+        let kind = if ruin.was_headquarters {
+            RenderBuildingKind::Headquarters
+        } else {
+            RenderBuildingKind::Guardhouse
+        };
+        push_sorted(
+            &mut sprites,
+            pos.0,
+            pos.1,
+            10,
+            building_sprite(nation, kind, RenderConstructionStage::Ruin),
+            ruin.former_owner as f32,
+        );
+    }
+
+    // Optional Showcase Props (for full atlas & UI inspection)
+    for prop in props {
+        if prop.node.x >= w || prop.node.y >= h {
+            continue;
+        }
+        let pos = node_world_pos(prop.node.x, prop.node.y, world.heights[prop.node.index(w)]);
+        match prop.kind {
+            ShowcasePropKind::Building {
+                nation,
+                kind,
+                stage,
+                owner,
+            } => {
+                push_sorted(
+                    &mut sprites,
+                    pos.0,
+                    pos.1,
+                    10,
+                    building_sprite(nation, kind, stage),
+                    owner as f32,
+                );
+                if stage == RenderConstructionStage::Finished
+                    && let Some(ov) = building_animated_overlay(nation, kind, global_frame4)
+                {
+                    push_sorted(&mut sprites, pos.0, pos.1, 11, ov, owner as f32);
+                }
+            }
+            ShowcasePropKind::Profession { prof, dir, owner } => {
+                push_sorted(
+                    &mut sprites,
+                    pos.0,
+                    pos.1,
+                    15,
+                    profession_sprite(prof, dir, global_frame4),
+                    owner as f32,
+                );
+            }
+            ShowcasePropKind::Soldier { rank, dir, owner } => {
+                push_sorted(
+                    &mut sprites,
+                    pos.0,
+                    pos.1,
+                    16,
+                    soldier_sprite(rank, dir, global_frame4),
+                    owner as f32,
+                );
+            }
+            ShowcasePropKind::TransportShip { dir, owner } => {
+                push_sorted(
+                    &mut sprites,
+                    pos.0,
+                    pos.1,
+                    12,
+                    transport_ship_sprite(dir, global_frame4),
+                    owner as f32,
+                );
+            }
+            ShowcasePropKind::GeologistSign { sign } => {
+                push_sorted(
+                    &mut sprites,
+                    pos.0,
+                    pos.1,
+                    6,
+                    geologist_sign_sprite(sign),
+                    -1.0,
+                );
+            }
+            ShowcasePropKind::CropField { stage } => {
+                push_sorted(
+                    &mut sprites,
+                    pos.0,
+                    pos.1,
+                    -20,
+                    crop_field_sprite(stage),
+                    -1.0,
+                );
+            }
+            ShowcasePropKind::FallingTree { frame } => {
+                push_sorted(
+                    &mut sprites,
+                    pos.0,
+                    pos.1,
+                    3,
+                    falling_tree_sprite(frame),
+                    -1.0,
+                );
+            }
+        }
+    }
+
+    // Wild animals
     for c in &world.critters {
         let p0 = node_world_pos(c.node.x, c.node.y, world.heights[c.node.index(w)]);
         let p1 = node_world_pos(c.target.x, c.target.y, world.heights[c.target.index(w)]);
@@ -662,9 +1112,18 @@ pub fn build_entity_instances(world: &SimWorld, alpha: f32, show_building_sites:
         let t = ((c.progress_permille as f32) + a * 65.0).clamp(0.0, 1000.0) / 1000.0;
         let ix = p0.0 + (p1.0 - p0.0) * t;
         let iy = p0.1 + (p1.1 - p0.1) * t;
-        out.extend_from_slice(&[ix, iy, 4.0, c.species as f32, c.dir as u8 as f32, 0.0, 0.85]);
+        let stride_f = ((t * 4.0) as u8) & 1;
+        push_sorted(
+            &mut sprites,
+            ix,
+            iy,
+            8,
+            animal_sprite(c.species, c.dir, stride_f),
+            -1.0,
+        );
     }
 
+    // Flag ware stacks (up to 8 slots per flag)
     const SLOT_OFFSETS: [(f32, f32); 8] = [
         (-9.0, 3.0),
         (9.0, 3.0),
@@ -679,21 +1138,21 @@ pub fn build_entity_instances(world: &SimWorld, alpha: f32, show_building_sites:
         let base = node_world_pos(flag.node.x, flag.node.y, world.heights[flag.node.index(w)]);
         for (slot_i, ware) in flag.slots.iter().take(8).enumerate() {
             let (ox, oy) = SLOT_OFFSETS[slot_i];
-            out.extend_from_slice(&[
+            push_sorted(
+                &mut sprites,
                 base.0 + ox,
                 base.1 + oy,
-                7.0,
-                ware.ware as u8 as f32,
-                0.0,
+                6,
+                ware_sprite(ware.ware as u8),
                 flag.owner as f32,
-                1.0,
-            ]);
+            );
         }
     }
 
+    // Road carriers, pack donkeys & rowboats
     for road in world.logistics.roads.values() {
         push_road_agent_instance(
-            &mut out,
+            &mut sprites,
             world,
             &road.nodes,
             &road.primary_agent,
@@ -702,70 +1161,11 @@ pub fn build_entity_instances(world: &SimWorld, alpha: f32, show_building_sites:
             0.0,
         );
         if let Some(donkey) = &road.donkey_agent {
-            push_road_agent_instance(&mut out, world, &road.nodes, donkey, road.owner, a, 4.5);
+            push_road_agent_instance(&mut sprites, world, &road.nodes, donkey, road.owner, a, 4.5);
         }
     }
 
-    let player0_view = world
-        .military
-        .views
-        .first()
-        .filter(|v| v.levels.len() == (w as usize) * (h as usize));
-    // Economy buildings (kind = 11.0): `variant` = building kind, `dir` = nation,
-    // `owner` = player. Construction sites render smaller before completion.
-    for b in &world.economy.buildings {
-        let idx = b.node.index(w);
-        if let Some(view) = player0_view
-            && b.player != 0
-            && view.levels[idx] != 2
-        {
-            continue;
-        }
-        if b.node.x >= w || b.node.y >= h {
-            continue;
-        }
-        let pos = node_world_pos(b.node.x, b.node.y, world.heights[idx]);
-        let nation = world
-            .economy
-            .player(b.player)
-            .map(|p| p.nation as u8 as f32)
-            .unwrap_or(0.0);
-        let base_scale = match b.kind.placement_class() {
-            PlacementClass::Any => 1.25,
-            PlacementClass::Castle => 1.12,
-            PlacementClass::House | PlacementClass::Harbor | PlacementClass::Mine => 0.92,
-            PlacementClass::Hut => 0.72,
-        };
-        let scale = if b.built {
-            base_scale
-        } else {
-            base_scale * 0.55
-        };
-        out.extend_from_slice(&[
-            pos.0,
-            pos.1,
-            11.0,
-            b.kind as u8 as f32,
-            nation,
-            b.player as f32,
-            scale,
-        ]);
-        // Visible construction scaffold stages 1..=4 (kind = 13.0).
-        if !b.built {
-            let stage = b.scaffold_stage() as f32;
-            out.extend_from_slice(&[
-                pos.0,
-                pos.1,
-                13.0,
-                stage,
-                nation,
-                b.player as f32,
-                base_scale,
-            ]);
-        }
-    }
-
-    // Outdoor agents (kind = 12.0) with sub-tick alpha interpolation on 3D edges.
+    // Outdoor agents (planiers, builders, foresters, lumberjacks, farmers, stonecutters, fishermen, hunters, geologists, scouts)
     for agent in &world.outdoor.agents {
         let p0 = node_world_pos(
             agent.current.x,
@@ -780,143 +1180,61 @@ pub fn build_entity_instances(world: &SimWorld, alpha: f32, show_building_sites:
         let t = agent.edge_progress(a);
         let ix = p0.0 + (p1.0 - p0.0) * t;
         let iy = p0.1 + (p1.1 - p0.1) * t;
-        out.extend_from_slice(&[
+        let frame = match agent.state {
+            AgentState::Walking => ((t * 4.0) as u8) & 3,
+            AgentState::Working => ((anim_tick * 0.6) as u8) & 3,
+            AgentState::Idle => 0,
+        };
+        push_sorted(
+            &mut sprites,
             ix,
             iy,
-            12.0,
-            agent.role as u8 as f32,
-            agent.dir as u8 as f32,
+            15,
+            profession_sprite(map_outdoor_role(agent.role), agent.dir, frame),
             agent.player as f32,
-            0.9,
-        ]);
+        );
     }
 
-    // Grain fields (kind = 14.0): variant = growth stage.
-    for field in &world.outdoor.fields {
-        let idx = field.node.index(w);
-        if field.node.x >= w || field.node.y >= h {
-            continue;
-        }
-        let pos = node_world_pos(field.node.x, field.node.y, world.heights[idx]);
-        out.extend_from_slice(&[
-            pos.0,
-            pos.1,
-            14.0,
-            field.stage as f32,
-            field.player as f32,
-            0.0,
-            1.0,
-        ]);
-    }
-
-    // Geologist resource signs (kind = 15.0): variant = resource, dir = size.
-    for sign in &world.outdoor.signs {
-        let idx = sign.node.index(w);
-        if sign.node.x >= w || sign.node.y >= h {
-            continue;
-        }
-        let pos = node_world_pos(sign.node.x, sign.node.y, world.heights[idx]);
-        out.extend_from_slice(&[
-            pos.0,
-            pos.1,
-            15.0,
-            sign.resource as u8 as f32,
-            sign.size as u8 as f32,
-            0.0,
-            1.0,
-        ]);
-    }
-
-    // Fog-of-war ghost buildings remembered in explored (halbschatten) areas (kind = 20.0).
-    if let Some(view) = player0_view {
-        for mem in view.remembered.values() {
-            if mem.owner == 0 || mem.node.x >= w || mem.node.y >= h {
-                continue;
-            }
-            let idx = mem.node.index(w);
-            if view.levels[idx] != 1 {
-                continue;
-            }
-            let pos = node_world_pos(mem.node.x, mem.node.y, world.heights[idx]);
-            let nation = world
-                .economy
-                .player(mem.owner)
-                .map(|p| p.nation as u8 as f32)
-                .unwrap_or(0.0);
-            out.extend_from_slice(&[
-                pos.0,
-                pos.1,
-                20.0,
-                mem.kind as u8 as f32,
-                nation,
-                mem.owner as f32,
-                0.85,
-            ]);
-        }
-    }
-
-    // Visible border stones (kind = 16.0) along territory borders.
-    for y in 0..h {
-        for x in 0..w {
-            let node = HexNode::new(x, y);
-            let idx = node.index(w);
-            if !world.border_stones[idx] {
-                continue;
-            }
-            let Some(owner) = world.territory_owner.get(idx).copied().flatten() else {
-                continue;
-            };
-            let pos = node_world_pos(x, y, world.heights[idx]);
-            out.extend_from_slice(&[
-                pos.0,
-                pos.1,
-                16.0,
-                (owner + 1) as f32,
-                0.0,
-                owner as f32,
-                0.9,
-            ]);
-        }
-    }
-
-    // Smoking ruins (kind = 17.0).
-    for ruin in &world.military.ruins {
-        if ruin.node.x >= w || ruin.node.y >= h {
-            continue;
-        }
-        let idx = ruin.node.index(w);
-        let pos = node_world_pos(ruin.node.x, ruin.node.y, world.heights[idx]);
-        let hq = if ruin.was_headquarters { 1.0 } else { 0.0 };
-        out.extend_from_slice(&[
-            pos.0,
-            pos.1,
-            17.0,
-            hq,
-            ruin.former_owner as f32,
-            ruin.former_owner as f32,
-            1.0,
-        ]);
-    }
-
-    // Active duels at the target flag (kind = 18.0): variant = attacker, dir = defender.
+    // Active 1-vs-1 soldier sword duels at the attacked building's flag (with actual 5 soldier ranks!)
+    let duel_frame = 2 + (((anim_tick * 0.5) as u8) & 1);
     for duel in &world.military.duels {
         if duel.resolved || duel.flag_node.x >= w || duel.flag_node.y >= h {
             continue;
         }
         let idx = duel.flag_node.index(w);
         let pos = node_world_pos(duel.flag_node.x, duel.flag_node.y, world.heights[idx]);
-        out.extend_from_slice(&[
-            pos.0,
-            pos.1,
-            18.0,
+        let att_rank = RenderSoldierRank::from_u8(duel.current_attacker_rank().unwrap_or(0));
+        let def_rank = RenderSoldierRank::from_u8(duel.current_defender_rank().unwrap_or(0));
+        push_sorted(
+            &mut sprites,
+            pos.0 - 8.5,
+            pos.1 + 2.0,
+            17,
+            soldier_sprite(att_rank, HexDir::East, duel_frame),
             duel.attacker as f32,
+        );
+        push_sorted(
+            &mut sprites,
+            pos.0 + 8.5,
+            pos.1 + 2.0,
+            17,
+            soldier_sprite(def_rank, HexDir::West, duel_frame ^ 1),
             duel.defender as f32,
-            0.0,
-            1.0,
-        ]);
+        );
     }
 
-    // Ballistic catapult projectiles (kind = 19.0) with sub-tick interpolation.
+    // Ballistic catapult stone projectiles
+    let boulder_spec = SpriteQuadSpec {
+        layer: 7,
+        cell_index: 240,
+        grid_dim: 16,
+        uv_x: 0.0,
+        uv_y: 15.0 * 0.0625,
+        uv_size: 0.0625,
+        draw_w: 18.0,
+        draw_h: 18.0,
+        anchor_y: -0.5,
+    };
     for shot in &world.military.shots {
         let p0 = node_world_pos(shot.from.x, shot.from.y, world.heights[shot.from.index(w)]);
         let p1 = node_world_pos(shot.to.x, shot.to.y, world.heights[shot.to.index(w)]);
@@ -925,14 +1243,35 @@ pub fn build_entity_instances(world: &SimWorld, alpha: f32, show_building_sites:
         let ix = p0.0 + (p1.0 - p0.0) * t;
         let arc = (t * std::f32::consts::PI).sin() * 42.0;
         let iy = p0.1 + (p1.1 - p0.1) * t - arc;
-        out.extend_from_slice(&[ix, iy, 19.0, shot.owner as f32, 0.0, shot.owner as f32, 1.0]);
+        push_sorted(&mut sprites, ix, iy, 30, boulder_spec, -1.0);
     }
 
+    sprites.sort_by(|lhs, rhs| {
+        lhs.sort_y
+            .total_cmp(&rhs.sort_y)
+            .then_with(|| lhs.z_bias.cmp(&rhs.z_bias))
+    });
+
+    let mut out = Vec::with_capacity(sprites.len() * ENTITY_INSTANCE_FLOATS);
+    for s in sprites {
+        out.extend_from_slice(&[
+            s.world_x,
+            s.world_y,
+            s.spec.draw_w,
+            s.spec.draw_h,
+            s.spec.anchor_y,
+            s.spec.layer as f32,
+            s.spec.uv_x,
+            s.spec.uv_y,
+            s.spec.uv_size,
+            s.owner_player,
+        ]);
+    }
     out
 }
 
 fn push_road_agent_instance(
-    out: &mut Vec<f32>,
+    sprites: &mut Vec<DepthSortedSprite>,
     world: &SimWorld,
     nodes: &[HexNode],
     agent: &RoadAgent,
@@ -962,25 +1301,248 @@ fn push_road_agent_instance(
     let ix = p0.0 + (p1.0 - p0.0) * local_t + lateral_offset;
     let iy = p0.1 + (p1.1 - p0.1) * local_t;
 
-    let kind_id = match agent.kind {
-        RoadAgentKind::Carrier => 8.0,
-        RoadAgentKind::PackDonkey => 9.0,
-        RoadAgentKind::Rowboat => 10.0,
-    };
-    let carried_variant = match &agent.task {
-        RoadAgentTask::Carrying { ware, .. } => (ware.ware as u8 as f32) + 1.0,
-        _ => 0.0,
+    let moving = agent.pos_permille != agent.prev_pos_permille;
+    let anim_frame = if moving {
+        ((interp_p * 0.012) as u8) & 3
+    } else {
+        0
     };
 
-    out.extend_from_slice(&[
-        ix,
-        iy,
-        kind_id,
-        carried_variant,
-        agent.facing as u8 as f32,
-        owner as f32,
-        1.0,
-    ]);
+    let carried_ware = match &agent.task {
+        RoadAgentTask::Carrying { ware, .. } => Some(ware.ware as u8),
+        _ => None,
+    };
+
+    let spec = match agent.kind {
+        RoadAgentKind::Carrier => {
+            profession_sprite(RenderProfession::Carrier, agent.facing, anim_frame)
+        }
+        RoadAgentKind::PackDonkey => {
+            donkey_sprite(agent.facing, anim_frame, carried_ware.is_some())
+        }
+        RoadAgentKind::Rowboat => rowboat_sprite(agent.facing, anim_frame),
+    };
+    push_sorted(sprites, ix, iy, 14, spec, owner as f32);
+
+    if let Some(w_id) = carried_ware {
+        let mut ware_spec = ware_sprite(w_id);
+        ware_spec.draw_w = 12.0;
+        ware_spec.draw_h = 12.0;
+        push_sorted(sprites, ix, iy - 13.0, 15, ware_spec, owner as f32);
+    }
+}
+
+/// Builds active particle emitter anchors `[world_x, world_y, kind_id, intensity]` for smoke, sparks, wood chips & stone dust.
+pub fn build_particle_emitters(world: &SimWorld, props: &[ShowcaseProp]) -> Vec<f32> {
+    let w = world.width;
+    let h = world.height;
+    let mut out = Vec::new();
+
+    for &(_, _, hq_node) in &world.hq_nodes {
+        let pos = node_world_pos(hq_node.x, hq_node.y, world.heights[hq_node.index(w)]);
+        out.extend_from_slice(&[
+            pos.0 - 16.0,
+            pos.1 - 54.0,
+            ParticleKind::ChimneySmoke as u8 as f32,
+            1.0,
+        ]);
+        out.extend_from_slice(&[
+            pos.0 + 18.0,
+            pos.1 - 18.0,
+            ParticleKind::ForgeSparks as u8 as f32,
+            0.55,
+        ]);
+    }
+
+    for b in &world.economy.buildings {
+        if b.node.x >= w || b.node.y >= h {
+            continue;
+        }
+        let pos = node_world_pos(b.node.x, b.node.y, world.heights[b.node.index(w)]);
+        if !b.built {
+            let st = b.scaffold_stage();
+            let (kind, y_off) = if st <= 2 {
+                (ParticleKind::StoneDust, -10.0)
+            } else {
+                (ParticleKind::WoodChips, -22.0)
+            };
+            out.extend_from_slice(&[pos.0, pos.1 + y_off, kind as u8 as f32, 0.70]);
+            continue;
+        }
+        if let Some(rk) = RenderBuildingKind::from_u8(b.kind as u8) {
+            emit_finished_building_particles(&mut out, pos, rk);
+        }
+    }
+
+    for agent in &world.outdoor.agents {
+        if agent.state != AgentState::Working || agent.current.x >= w || agent.current.y >= h {
+            continue;
+        }
+        let pos = node_world_pos(
+            agent.current.x,
+            agent.current.y,
+            world.heights[agent.current.index(w)],
+        );
+        match agent.role {
+            OutdoorRole::Holzfeller | OutdoorRole::Bauarbeiter => {
+                out.extend_from_slice(&[
+                    pos.0,
+                    pos.1 - 12.0,
+                    ParticleKind::WoodChips as u8 as f32,
+                    0.95,
+                ]);
+            }
+            OutdoorRole::Steinmetz | OutdoorRole::Planierer | OutdoorRole::Geologe => {
+                out.extend_from_slice(&[
+                    pos.0,
+                    pos.1 - 8.0,
+                    ParticleKind::StoneDust as u8 as f32,
+                    0.85,
+                ]);
+            }
+            _ => {}
+        }
+    }
+
+    for ft in &world.outdoor.falling_trees {
+        if ft.node.x < w && ft.node.y < h {
+            let pos = node_world_pos(ft.node.x, ft.node.y, world.heights[ft.node.index(w)]);
+            out.extend_from_slice(&[
+                pos.0,
+                pos.1 - 10.0,
+                ParticleKind::WoodChips as u8 as f32,
+                1.1,
+            ]);
+        }
+    }
+
+    for ruin in &world.military.ruins {
+        if ruin.node.x < w && ruin.node.y < h {
+            let pos = node_world_pos(ruin.node.x, ruin.node.y, world.heights[ruin.node.index(w)]);
+            out.extend_from_slice(&[
+                pos.0,
+                pos.1 - 16.0,
+                ParticleKind::RuinSmoke as u8 as f32,
+                1.2,
+            ]);
+        }
+    }
+
+    for duel in &world.military.duels {
+        if !duel.resolved && duel.flag_node.x < w && duel.flag_node.y < h {
+            let pos = node_world_pos(
+                duel.flag_node.x,
+                duel.flag_node.y,
+                world.heights[duel.flag_node.index(w)],
+            );
+            out.extend_from_slice(&[
+                pos.0,
+                pos.1 - 14.0,
+                ParticleKind::ForgeSparks as u8 as f32,
+                0.85,
+            ]);
+        }
+    }
+
+    for prop in props {
+        if prop.node.x >= w || prop.node.y >= h {
+            continue;
+        }
+        let pos = node_world_pos(prop.node.x, prop.node.y, world.heights[prop.node.index(w)]);
+        match prop.kind {
+            ShowcasePropKind::Building { kind, stage, .. } => match stage {
+                RenderConstructionStage::Ruin => {
+                    out.extend_from_slice(&[
+                        pos.0,
+                        pos.1 - 16.0,
+                        ParticleKind::RuinSmoke as u8 as f32,
+                        1.2,
+                    ]);
+                }
+                RenderConstructionStage::Stage1 | RenderConstructionStage::Stage2 => {
+                    out.extend_from_slice(&[
+                        pos.0,
+                        pos.1 - 10.0,
+                        ParticleKind::StoneDust as u8 as f32,
+                        0.80,
+                    ]);
+                }
+                RenderConstructionStage::Stage3 | RenderConstructionStage::Stage4 => {
+                    out.extend_from_slice(&[
+                        pos.0,
+                        pos.1 - 22.0,
+                        ParticleKind::WoodChips as u8 as f32,
+                        0.80,
+                    ]);
+                }
+                RenderConstructionStage::Finished => {
+                    emit_finished_building_particles(&mut out, pos, kind);
+                }
+            },
+            ShowcasePropKind::FallingTree { .. } => {
+                out.extend_from_slice(&[
+                    pos.0,
+                    pos.1 - 10.0,
+                    ParticleKind::WoodChips as u8 as f32,
+                    1.1,
+                ]);
+            }
+            _ => {}
+        }
+    }
+
+    out
+}
+
+fn emit_finished_building_particles(out: &mut Vec<f32>, pos: (f32, f32), kind: RenderBuildingKind) {
+    match kind {
+        RenderBuildingKind::Lumberjack
+        | RenderBuildingKind::Sawmill
+        | RenderBuildingKind::Shipyard => {
+            out.extend_from_slice(&[
+                pos.0 + 10.0,
+                pos.1 - 12.0,
+                ParticleKind::WoodChips as u8 as f32,
+                1.0,
+            ]);
+        }
+        RenderBuildingKind::IronSmelter
+        | RenderBuildingKind::Smith
+        | RenderBuildingKind::Toolsmith
+        | RenderBuildingKind::Mint => {
+            out.extend_from_slice(&[
+                pos.0 - 8.0,
+                pos.1 - 42.0,
+                ParticleKind::ChimneySmoke as u8 as f32,
+                1.0,
+            ]);
+            out.extend_from_slice(&[
+                pos.0 + 12.0,
+                pos.1 - 16.0,
+                ParticleKind::ForgeSparks as u8 as f32,
+                1.1,
+            ]);
+        }
+        RenderBuildingKind::Bakery
+        | RenderBuildingKind::Brewery
+        | RenderBuildingKind::Slaughterhouse => {
+            out.extend_from_slice(&[
+                pos.0 - 6.0,
+                pos.1 - 38.0,
+                ParticleKind::ChimneySmoke as u8 as f32,
+                0.95,
+            ]);
+        }
+        RenderBuildingKind::Quarry | RenderBuildingKind::GraniteMine => {
+            out.extend_from_slice(&[
+                pos.0 + 8.0,
+                pos.1 - 10.0,
+                ParticleKind::StoneDust as u8 as f32,
+                0.95,
+            ]);
+        }
+        _ => {}
+    }
 }
 
 /// Exact 3D height-aware barycentric triangle ray-picking across the displaced Gouraud mesh!
@@ -1193,5 +1755,56 @@ mod tests {
             center_close.gain > center_zoomed_out.gain,
             "zooming in must increase local work sound presence"
         );
+    }
+
+    #[test]
+    fn builds_depth_sorted_hd_sprite_instances_and_particle_emitters() {
+        let world = SimWorld::generate_standalone_island(48, 48, 42);
+        let props = [
+            ShowcaseProp {
+                node: HexNode::new(20, 22),
+                kind: ShowcasePropKind::Building {
+                    nation: Nation::Vikings,
+                    kind: RenderBuildingKind::Smith,
+                    stage: RenderConstructionStage::Finished,
+                    owner: 1,
+                },
+            },
+            ShowcaseProp {
+                node: HexNode::new(22, 20),
+                kind: ShowcasePropKind::Building {
+                    nation: Nation::Asians,
+                    kind: RenderBuildingKind::Fortress,
+                    stage: RenderConstructionStage::Ruin,
+                    owner: 2,
+                },
+            },
+            ShowcaseProp {
+                node: HexNode::new(21, 24),
+                kind: ShowcasePropKind::Soldier {
+                    rank: RenderSoldierRank::General,
+                    dir: HexDir::SouthEast,
+                    owner: 0,
+                },
+            },
+        ];
+
+        let inst = build_entity_instances_with_props(&world, 0.5, true, &props);
+        assert!(inst.len() >= ENTITY_INSTANCE_FLOATS * 10);
+        assert!(inst.len().is_multiple_of(ENTITY_INSTANCE_FLOATS));
+
+        let count = inst.len() / ENTITY_INSTANCE_FLOATS;
+        for i in 1..count {
+            let prev_y = inst[(i - 1) * ENTITY_INSTANCE_FLOATS + 1];
+            let curr_y = inst[i * ENTITY_INSTANCE_FLOATS + 1];
+            assert!(
+                curr_y >= prev_y,
+                "instances must be Y-sorted back-to-front: {curr_y} < {prev_y}"
+            );
+        }
+
+        let emitters = build_particle_emitters(&world, &props);
+        assert!(emitters.len().is_multiple_of(PARTICLE_EMITTER_FLOATS));
+        assert!(emitters.len() >= 4 * PARTICLE_EMITTER_FLOATS);
     }
 }

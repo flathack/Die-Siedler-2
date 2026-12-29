@@ -1,12 +1,15 @@
 /**
- * WebGL2 3D Gouraud-shaded triangle terrain engine with:
- * 1. 11-layer HD Biome Texture Array, directional mountain elevation drop-shadows,
- *    smooth barycentric biome transitions, animated water & rolling shoreline surf/foam,
- * 2. Live-switchable Original 1.51 Indexed Texture + Real-Time CRNG Water/Lava Palette Cycling
- *    + GPU 3x3 xBRZ Edge-Directed Pixel-Art Upscaling Shader,
- * 3. Sub-tick (`alpha`) interpolated isometric HD sprite instances.
+ * WebGL2 3D Gouraud-shaded triangle terrain, 9-layer HD/Original xBRZ Sprite Atlas,
+ * and Instanced Premultiplied-Alpha Particle Engine for Die Siedler II HD Remake.
  */
 
+import {
+  HdSpriteAtlasData,
+  SPRITE_ATLAS_ORIG_LAYER,
+  SPRITE_ATLAS_SIZE,
+  SPRITE_ATLAS_TOTAL_LAYERS,
+  buildHdSpriteAtlas,
+} from "./hd-sprite-atlas";
 import {
   BIOME_LAYER_COUNT,
   BIOME_TEX_SIZE,
@@ -15,8 +18,10 @@ import {
   buildProceduralHdBiomeArray,
   evaluateCycledPaletteRgba,
 } from "./hd-terrain-textures";
+import { PARTICLE_INSTANCE_FLOATS } from "./particles";
 
 const TERRAIN_STRIDE_FLOATS = 14;
+const SPRITE_STRIDE_FLOATS = 10;
 
 const TERRAIN_VS = `#version 300 es
 precision highp float;
@@ -120,7 +125,6 @@ vec3 sampleOriginalXbrz(vec2 atlasUv) {
   ivec2 base = ivec2(floor(fpos));
   vec2 fp = fract(fpos);
 
-  // 3x3 neighborhood around center pixel E
   vec3 A = fetchOrigTexel(base + ivec2(-1, -1), size);
   vec3 B = fetchOrigTexel(base + ivec2( 0, -1), size);
   vec3 C = fetchOrigTexel(base + ivec2( 1, -1), size);
@@ -131,10 +135,8 @@ vec3 sampleOriginalXbrz(vec2 atlasUv) {
   vec3 H = fetchOrigTexel(base + ivec2( 0,  1), size);
   vec3 I = fetchOrigTexel(base + ivec2( 1,  1), size);
 
-  // Edge-directed 4-corner xBRZ diagonal contour reconstruction
   vec3 res = E;
 
-  // Top-left quadrant: check diagonal D-B vs E-A
   if (fp.x < 0.5 && fp.y < 0.5) {
     float d_DB = yuvDist(D, B);
     float d_EA = yuvDist(E, A) + yuvDist(E, C) * 0.25 + yuvDist(E, G) * 0.25;
@@ -144,7 +146,6 @@ vec3 sampleOriginalXbrz(vec2 atlasUv) {
       res = mix(res, diag, w * 0.88);
     }
   }
-  // Top-right quadrant: check diagonal B-F vs E-C
   if (fp.x >= 0.5 && fp.y < 0.5) {
     float d_BF = yuvDist(B, F);
     float d_EC = yuvDist(E, C) + yuvDist(E, A) * 0.25 + yuvDist(E, I) * 0.25;
@@ -154,7 +155,6 @@ vec3 sampleOriginalXbrz(vec2 atlasUv) {
       res = mix(res, diag, w * 0.88);
     }
   }
-  // Bottom-left quadrant: check diagonal D-H vs E-G
   if (fp.x < 0.5 && fp.y >= 0.5) {
     float d_DH = yuvDist(D, H);
     float d_EG = yuvDist(E, G) + yuvDist(E, A) * 0.25 + yuvDist(E, I) * 0.25;
@@ -164,7 +164,6 @@ vec3 sampleOriginalXbrz(vec2 atlasUv) {
       res = mix(res, diag, w * 0.88);
     }
   }
-  // Bottom-right quadrant: check diagonal F-H vs E-I
   if (fp.x >= 0.5 && fp.y >= 0.5) {
     float d_FH = yuvDist(F, H);
     float d_EI = yuvDist(E, I) + yuvDist(E, C) * 0.25 + yuvDist(E, G) * 0.25;
@@ -181,19 +180,15 @@ vec3 sampleOriginalXbrz(vec2 atlasUv) {
 void main() {
   int biomeIdx = int(floor(v_biome + 0.5));
 
-  // Road / Donkey-Road / Waterway 3D ribbons (biome markers 20..22)
   if (biomeIdx >= 20) {
     vec3 roadCol = v_color;
     if (biomeIdx == 21) {
-      // Paved Eselstraße cobblestones
       float cobble = sin(v_worldPos.x * 0.65) * cos(v_worldPos.y * 0.65);
       roadCol += vec3(0.05) * step(0.1, cobble);
     } else if (biomeIdx == 22) {
-      // Waterway shimmer
       float buoy = sin((v_worldPos.x + v_worldPos.y) * 0.25 - u_timeSec * 3.0);
       roadCol += vec3(0.14) * smoothstep(0.6, 0.95, buoy);
     } else {
-      // Tamped dirt road wheel tracks
       float rut = sin(v_uv.x * 9.42) * 0.04;
       roadCol += vec3(rut);
     }
@@ -205,12 +200,10 @@ void main() {
   vec3 surfaceCol;
 
   if (u_originalXbrzMode == 1) {
-    // Map biome index into 4x4 sub-tile of clean-room 256x256 retro atlas or imported 256x256 TEX*.LBM
     int bClamped = clamp(biomeIdx, 0, 10);
     vec2 subUv = fract(v_uv * 1.35);
     vec2 atlasUv;
     if (u_origIsImportedTexLbm == 1) {
-      // Original TEX5/6/7.LBM stores 48x48 / 64x64 biome cells across 256x256 sheet
       int cx = bClamped & 3;
       int cy = (bClamped >> 2) & 3;
       atlasUv = (vec2(float(cx), float(cy)) + subUv * 0.88 + 0.06) * 0.25;
@@ -219,28 +212,23 @@ void main() {
       int cy = bClamped >> 2;
       atlasUv = (vec2(float(cx), float(cy)) + subUv * 0.92 + 0.04) * 0.25;
     }
-    // Quantize Gouraud shade into 16 authentic 1996 GOURAUD.DAT levels!
     float qShade = floor(v_shade * 16.0 + 0.5) / 16.0;
     surfaceCol = sampleOriginalXbrz(atlasUv) * qShade * v_shadow;
   } else {
-    // HD Remaster Mode: trilinear 11-layer HD Biome Array + smooth vertex biome blending
     float layer = float(clamp(biomeIdx, 0, 10));
     vec2 hdUv = v_uv;
     if (v_water > 0.5) {
       hdUv += vec2(sin(u_timeSec * 0.35 + v_worldPos.y * 0.015), cos(u_timeSec * 0.28 + v_worldPos.x * 0.015)) * 0.06;
     }
     vec3 texSample = texture(u_hdBiomes, vec3(hdUv, layer)).rgb;
-    // Combine crisp HD texture detail with smooth vertex-feathered biome tint
     vec3 blended = mix(texSample, v_color * (texSample / max(vec3(0.18), vec3(dot(texSample, vec3(0.333))))), 0.38);
 
     if (v_water > 0.5) {
-      // Animated deep/shallow water waves + specular sun glints
       float w1 = sin(v_worldPos.x * 0.062 + u_timeSec * 2.3) * cos(v_worldPos.y * 0.085 - u_timeSec * 1.7);
       float w2 = sin((v_worldPos.x - v_worldPos.y) * 0.11 + u_timeSec * 2.9);
       float glint = smoothstep(0.66, 0.97, w1 * 0.58 + w2 * 0.42);
       blended += vec3(0.03, 0.07, 0.11) * w1 + vec3(0.26, 0.33, 0.39) * glint;
 
-      // Animated Shoreline Surf & Rolling White Foam (Uferbrandung!)
       if (v_coastFoam > 0.04) {
         float shoreDist = clamp(1.0 - v_coastFoam, 0.0, 1.0);
         float surfPhase = fract(shoreDist * 2.4 - u_timeSec * 0.55 + sin(v_worldPos.x * 0.05) * 0.08);
@@ -251,7 +239,6 @@ void main() {
       }
     }
 
-    // Subtle Blue Byte Gouraud triangle facet highlight + cool ambient skylight in mountain drop-shadows
     float minBary = min(min(v_bary.x, v_bary.y), v_bary.z);
     float facet = 0.975 + 0.025 * smoothstep(0.0, 0.14, minBary);
     vec3 shadowTint = mix(vec3(0.82, 0.88, 1.0), vec3(1.0), v_shadow);
@@ -269,11 +256,200 @@ precision highp float;
 
 layout(location = 0) in vec2 a_quad;
 layout(location = 1) in vec2 i_worldPos;
-layout(location = 2) in float i_kind;
-layout(location = 3) in float i_variant;
-layout(location = 4) in float i_dir;
-layout(location = 5) in float i_owner;
-layout(location = 6) in float i_scale;
+layout(location = 2) in vec2 i_drawSize;
+layout(location = 3) in float i_anchorY;
+layout(location = 4) in float i_layer;
+layout(location = 5) in vec3 i_uvRect;
+layout(location = 6) in float i_owner;
+
+uniform vec2 u_camCenter;
+uniform float u_camZoom;
+uniform vec2 u_viewport;
+
+out vec2 v_local01;
+out float v_layer;
+out vec3 v_uvRect;
+out float v_owner;
+
+void main() {
+  vec2 offsetWorld = vec2(
+    a_quad.x * i_drawSize.x * 0.5,
+    (a_quad.y + i_anchorY) * i_drawSize.y * 0.5
+  );
+  vec2 worldPt = i_worldPos + offsetWorld;
+  vec2 screenPx = (worldPt - u_camCenter) * u_camZoom + u_viewport * 0.5;
+  vec2 ndc = vec2(
+    (screenPx.x / u_viewport.x) * 2.0 - 1.0,
+    1.0 - (screenPx.y / u_viewport.y) * 2.0
+  );
+  gl_Position = vec4(ndc, 0.0, 1.0);
+  v_local01 = a_quad * 0.5 + 0.5;
+  v_layer = i_layer;
+  v_uvRect = i_uvRect;
+  v_owner = i_owner;
+}
+`;
+
+const SPRITE_FS = `#version 300 es
+precision highp float;
+precision highp sampler2DArray;
+
+in vec2 v_local01;
+in float v_layer;
+in vec3 v_uvRect;
+in float v_owner;
+
+uniform sampler2DArray u_spriteAtlas;
+uniform sampler2D u_origSpriteMask;
+uniform int u_originalXbrzMode;
+
+out vec4 outColor;
+
+vec3 playerPaletteColor(int p) {
+  int idx = ((p % 7) + 7) % 7;
+  if (idx == 0) return vec3(0.22, 0.52, 0.96); // Player 0: Blue
+  if (idx == 1) return vec3(0.95, 0.78, 0.18); // Player 1: Yellow
+  if (idx == 2) return vec3(0.88, 0.22, 0.20); // Player 2: Red
+  if (idx == 3) return vec3(0.72, 0.28, 0.86); // Player 3: Purple
+  if (idx == 4) return vec3(0.60, 0.62, 0.66); // Player 4: Grey
+  if (idx == 5) return vec3(0.22, 0.76, 0.34); // Player 5: Green
+  return vec3(0.95, 0.52, 0.16);               // Player 6: Orange
+}
+
+float yuvDist4(vec4 a, vec4 b) {
+  if (a.a < 0.1 && b.a < 0.1) return 0.0;
+  if ((a.a < 0.1) != (b.a < 0.1)) return 2.0;
+  vec3 d = a.rgb - b.rgb;
+  float y = dot(d, vec3(0.299, 0.587, 0.114));
+  float u = dot(d, vec3(-0.147, -0.289, 0.436));
+  float v = dot(d, vec3(0.615, -0.515, -0.100));
+  return sqrt(y * y * 2.2 + u * u + v * v);
+}
+
+vec4 fetchRetroPixel(int layer, vec2 cellMin, float cellSpan, ivec2 pxCoord, int gridRes, bool fromImported) {
+  ivec2 clamped = clamp(pxCoord, ivec2(0), ivec2(gridRes - 1));
+  vec2 uv = cellMin + (vec2(clamped) + 0.5) / float(gridRes) * cellSpan;
+  vec4 c = textureLod(u_spriteAtlas, vec3(uv, float(layer)), 0.0);
+  if (!fromImported) {
+    // Authentic 1996 6-bit VGA color quantization + crisp binary/shadow alpha
+    c.rgb = floor(c.rgb * 24.0 + 0.5) / 24.0;
+    c.a = c.a < 0.22 ? 0.0 : (c.a < 0.65 ? 0.44 : 1.0);
+  }
+  return c;
+}
+
+vec4 sampleSpriteXbrz(int hdLayer, vec2 cellMin, float cellSpan, vec2 local01) {
+  int gridDim = cellSpan > 0.09 ? 8 : 16;
+  int col = clamp(int(floor(cellMin.x * float(gridDim) + 0.5)), 0, gridDim - 1);
+  int row = clamp(int(floor(cellMin.y * float(gridDim) + 0.5)), 0, gridDim - 1);
+  int cellIdx = row * gridDim + col;
+
+  float hasImported = texelFetch(u_origSpriteMask, ivec2(cellIdx, clamp(hdLayer, 0, 7)), 0).r;
+  bool useImported = hasImported > 0.5;
+  int targetLayer = useImported ? ${SPRITE_ATLAS_ORIG_LAYER} : hdLayer;
+  int retroRes = useImported ? (cellSpan > 0.09 ? 128 : 64) : (cellSpan > 0.09 ? 48 : 32);
+
+  vec2 fpos = local01 * float(retroRes) - 0.5;
+  ivec2 base = ivec2(floor(fpos));
+  vec2 fp = fract(fpos);
+
+  vec4 A = fetchRetroPixel(targetLayer, cellMin, cellSpan, base + ivec2(-1, -1), retroRes, useImported);
+  vec4 B = fetchRetroPixel(targetLayer, cellMin, cellSpan, base + ivec2( 0, -1), retroRes, useImported);
+  vec4 C = fetchRetroPixel(targetLayer, cellMin, cellSpan, base + ivec2( 1, -1), retroRes, useImported);
+  vec4 D = fetchRetroPixel(targetLayer, cellMin, cellSpan, base + ivec2(-1,  0), retroRes, useImported);
+  vec4 E = fetchRetroPixel(targetLayer, cellMin, cellSpan, base + ivec2( 0,  0), retroRes, useImported);
+  vec4 F = fetchRetroPixel(targetLayer, cellMin, cellSpan, base + ivec2( 1,  0), retroRes, useImported);
+  vec4 G = fetchRetroPixel(targetLayer, cellMin, cellSpan, base + ivec2(-1,  1), retroRes, useImported);
+  vec4 H = fetchRetroPixel(targetLayer, cellMin, cellSpan, base + ivec2( 0,  1), retroRes, useImported);
+  vec4 I = fetchRetroPixel(targetLayer, cellMin, cellSpan, base + ivec2( 1,  1), retroRes, useImported);
+
+  vec4 res = E;
+
+  if (fp.x < 0.5 && fp.y < 0.5) {
+    float d_DB = yuvDist4(D, B);
+    float d_EA = yuvDist4(E, A);
+    if (d_DB < 0.22 && d_DB + 0.05 < d_EA) {
+      float w = smoothstep(0.42, 0.08, fp.x + fp.y);
+      res = mix(res, mix(D, B, 0.5), w);
+    }
+  } else if (fp.x >= 0.5 && fp.y < 0.5) {
+    float d_BF = yuvDist4(B, F);
+    float d_EC = yuvDist4(E, C);
+    if (d_BF < 0.22 && d_BF + 0.05 < d_EC) {
+      float w = smoothstep(0.42, 0.08, (1.0 - fp.x) + fp.y);
+      res = mix(res, mix(B, F, 0.5), w);
+    }
+  } else if (fp.x < 0.5 && fp.y >= 0.5) {
+    float d_DH = yuvDist4(D, H);
+    float d_EG = yuvDist4(E, G);
+    if (d_DH < 0.22 && d_DH + 0.05 < d_EG) {
+      float w = smoothstep(0.42, 0.08, fp.x + (1.0 - fp.y));
+      res = mix(res, mix(D, H, 0.5), w);
+    }
+  } else {
+    float d_FH = yuvDist4(F, H);
+    float d_EI = yuvDist4(E, I);
+    if (d_FH < 0.22 && d_FH + 0.05 < d_EI) {
+      float w = smoothstep(0.42, 0.08, (1.0 - fp.x) + (1.0 - fp.y));
+      res = mix(res, mix(F, H, 0.5), w);
+    }
+  }
+  return res;
+}
+
+void main() {
+  // Inset UV slightly by half a texel so mipmaps never bleed across adjacent atlas cells
+  vec2 clampedLocal = clamp(v_local01, vec2(0.006), vec2(0.994));
+  int hdLayer = clamp(int(floor(v_layer + 0.5)), 0, 7);
+  vec4 tex;
+
+  if (u_originalXbrzMode == 1) {
+    tex = sampleSpriteXbrz(hdLayer, v_uvRect.xy, v_uvRect.z, clampedLocal);
+  } else {
+    vec2 uv = v_uvRect.xy + clampedLocal * v_uvRect.z;
+    tex = texture(u_spriteAtlas, vec3(uv, float(hdLayer)));
+  }
+
+  if (tex.a < 0.03) {
+    discard;
+  }
+
+  bool isGhost = v_owner <= -9.5;
+  int ownerIdx = isGhost
+    ? int(floor(-v_owner - 10.0 + 0.5))
+    : int(floor(v_owner + 0.5));
+
+  vec3 rgb = tex.rgb;
+  if (isGhost || v_owner >= -0.5) {
+    float magentaMask = clamp((min(rgb.r, rgb.b) - rgb.g * 1.8) * 3.5, 0.0, 1.0);
+    if (magentaMask > 0.01) {
+      float clothLum = clamp((rgb.r + rgb.b) * 0.55, 0.22, 1.15);
+      vec3 teamRgb = playerPaletteColor(ownerIdx) * clothLum;
+      rgb = mix(rgb, teamRgb, magentaMask);
+    }
+  }
+
+  float alpha = tex.a;
+  if (isGhost) {
+    float gray = dot(rgb, vec3(0.299, 0.587, 0.114));
+    rgb = mix(vec3(gray) * vec3(0.72, 0.84, 0.98), rgb, 0.25);
+    alpha *= 0.62;
+  }
+
+  outColor = vec4(clamp(rgb, 0.0, 1.0), alpha);
+}
+`;
+
+const PARTICLE_VS = `#version 300 es
+precision highp float;
+
+layout(location = 0) in vec2 a_quad;
+layout(location = 1) in vec2 i_worldPos;
+layout(location = 2) in float i_sizePx;
+layout(location = 3) in float i_kind;
+layout(location = 4) in float i_age01;
+layout(location = 5) in float i_angle;
+layout(location = 6) in vec3 i_rgb;
 
 uniform vec2 u_camCenter;
 uniform float u_camZoom;
@@ -281,63 +457,14 @@ uniform vec2 u_viewport;
 
 out vec2 v_local;
 out float v_kind;
-out float v_variant;
-out float v_dir;
-out float v_owner;
+out float v_age01;
+out vec3 v_rgb;
 
 void main() {
-  vec2 sizePx = vec2(36.0, 46.0) * i_scale;
-  if (i_kind > 2.5 && i_kind < 3.5) {
-    sizePx = vec2(84.0, 76.0) * i_scale;
-  } else if (i_kind > 3.5 && i_kind < 4.5) {
-    sizePx = vec2(18.0, 14.0) * i_scale;
-  } else if (i_kind > 4.5 && i_kind < 5.5) {
-    sizePx = vec2(30.0, 26.0) * i_scale;
-  } else if (i_kind > 5.5 && i_kind < 6.5) {
-    sizePx = vec2(22.0, 22.0) * i_scale;
-  } else if (i_kind > 6.5 && i_kind < 7.5) {
-    sizePx = vec2(12.0, 10.0) * i_scale;
-  } else if (i_kind > 7.5 && i_kind < 8.5) {
-    sizePx = vec2(20.0, 28.0) * i_scale;
-  } else if (i_kind > 8.5 && i_kind < 9.5) {
-    sizePx = vec2(24.0, 22.0) * i_scale;
-  } else if (i_kind > 9.5 && i_kind < 10.5) {
-    sizePx = vec2(32.0, 20.0) * i_scale;
-  } else if (i_kind > 10.5 && i_kind < 11.5) {
-    // Economy building sprite (variant = building kind, dir = nation)
-    sizePx = vec2(78.0, 88.0) * i_scale;
-  } else if (i_kind > 11.5 && i_kind < 12.5) {
-    // Outdoor settler (variant = role, dir = 6-way facing)
-    sizePx = vec2(22.0, 34.0) * i_scale;
-  } else if (i_kind > 12.5 && i_kind < 13.5) {
-    // Construction scaffold stage 1..4
-    sizePx = vec2(58.0, 66.0) * i_scale;
-  } else if (i_kind > 13.5 && i_kind < 14.5) {
-    // Grain field tile
-    sizePx = vec2(38.0, 20.0) * i_scale;
-  } else if (i_kind > 14.5 && i_kind < 15.5) {
-    // Geologist resource sign
-    sizePx = vec2(22.0, 28.0) * i_scale;
-  } else if (i_kind > 15.5 && i_kind < 16.5) {
-    // Visible border stone
-    sizePx = vec2(18.0, 26.0) * i_scale;
-  } else if (i_kind > 16.5 && i_kind < 17.5) {
-    // Smoking ruin
-    sizePx = vec2(52.0, 62.0) * i_scale;
-  } else if (i_kind > 17.5 && i_kind < 18.5) {
-    // 1v1 flag duel crossed swords
-    sizePx = vec2(26.0, 26.0) * i_scale;
-  } else if (i_kind > 18.5 && i_kind < 19.5) {
-    // Catapult projectile
-    sizePx = vec2(14.0, 14.0) * i_scale;
-  } else if (i_kind > 19.5 && i_kind < 20.5) {
-    // Fog-of-war remembered ghost building
-    sizePx = vec2(72.0, 82.0) * i_scale;
-  }
-
-  float anchorShift = (i_kind > 5.5 && i_kind < 7.5) ? -0.15 : -0.85;
-  vec2 offsetWorld = vec2(a_quad.x * sizePx.x * 0.5, (a_quad.y + anchorShift) * sizePx.y * 0.5);
-  vec2 worldPt = i_worldPos + offsetWorld;
+  float c = cos(i_angle);
+  float s = sin(i_angle);
+  vec2 rotQuad = vec2(a_quad.x * c - a_quad.y * s, a_quad.x * s + a_quad.y * c);
+  vec2 worldPt = i_worldPos + rotQuad * (i_sizePx * 0.5);
   vec2 screenPx = (worldPt - u_camCenter) * u_camZoom + u_viewport * 0.5;
   vec2 ndc = vec2(
     (screenPx.x / u_viewport.x) * 2.0 - 1.0,
@@ -346,585 +473,57 @@ void main() {
   gl_Position = vec4(ndc, 0.0, 1.0);
   v_local = a_quad;
   v_kind = i_kind;
-  v_variant = i_variant;
-  v_dir = i_dir;
-  v_owner = i_owner;
+  v_age01 = i_age01;
+  v_rgb = i_rgb;
 }
 `;
 
-const SPRITE_FS = `#version 300 es
+const PARTICLE_FS = `#version 300 es
 precision highp float;
 
 in vec2 v_local;
 in float v_kind;
-in float v_variant;
-in float v_dir;
-in float v_owner;
-
-uniform float u_timeSec;
+in float v_age01;
+in vec3 v_rgb;
 
 out vec4 outColor;
 
 void main() {
-  vec2 p = v_local;
+  int kind = int(floor(v_kind + 0.5));
+  float fade = 1.0 - smoothstep(0.65, 1.0, v_age01);
 
-  if (v_kind < 1.5) {
-    if (p.y > 0.45 && abs(p.x) < 0.14) {
-      outColor = vec4(0.36, 0.22, 0.11, 1.0);
-      return;
-    }
-    float c1 = length((p - vec2(0.0, 0.15)) * vec2(1.25, 1.45));
-    float c2 = length((p - vec2(0.0, -0.25)) * vec2(1.55, 1.55));
-    float c3 = length((p - vec2(0.0, -0.58)) * vec2(2.1, 1.8));
-    if (c1 < 0.85 || c2 < 0.78 || c3 < 0.68) {
-      float light = clamp(0.75 - p.x * 0.28 - p.y * 0.22, 0.38, 1.2);
-      vec3 foliage = mix(vec3(0.13, 0.38, 0.14), vec3(0.24, 0.54, 0.19), fract(v_variant * 0.37));
-      outColor = vec4(foliage * light, 1.0);
-      return;
-    }
-    discard;
-  }
-
-  if (v_kind < 2.5) {
-    if (abs(p.x + 0.12) < 0.055 && p.y > -0.75 && p.y < 0.92) {
-      outColor = vec4(0.58, 0.42, 0.22, 1.0);
-      return;
-    }
-    float wave = sin(u_timeSec * 6.5 + p.x * 5.0) * 0.07;
-    if (p.x >= -0.07 && p.x <= 0.68 && p.y >= -0.72 + wave && p.y <= -0.18 + wave) {
-      vec3 cloth = vec3(0.82, 0.18, 0.16);
-      float sheen = 0.88 + 0.18 * sin(p.x * 8.0 - u_timeSec * 6.5);
-      outColor = vec4(cloth * sheen, 1.0);
-      return;
-    }
-    discard;
-  }
-
-  if (v_kind < 3.5) {
-    if (abs(p.x) < 0.72 && p.y > -0.05 && p.y < 0.82) {
-      float courses = step(0.15, fract(p.y * 9.0)) * 0.08;
-      float sideShade = p.x < 0.0 ? 1.06 : 0.82;
-      vec3 stone = vec3(0.68, 0.65, 0.59) * sideShade + courses;
-      if (abs(p.x) < 0.16 && p.y > 0.35) {
-        stone = vec3(0.28, 0.18, 0.10);
-      }
-      outColor = vec4(stone, 1.0);
-      return;
-    }
-    float roofHalfW = 0.82 * ((p.y + 0.78) / 0.75);
-    if (p.y >= -0.78 && p.y <= -0.03 && abs(p.x) <= roofHalfW) {
-      vec3 roofBase = v_owner < 0.5 ? vec3(0.72, 0.25, 0.16) : vec3(0.27, 0.39, 0.52);
-      float shingle = 0.92 + 0.10 * sin(p.y * 38.0 + p.x * 12.0);
-      float slopeLight = p.x < 0.0 ? 1.1 : 0.85;
-      outColor = vec4(roofBase * shingle * slopeLight, 1.0);
-      return;
-    }
-    discard;
-  }
-
-  if (v_kind < 4.5) {
-    float body = length((p - vec2(0.0, 0.15)) * vec2(1.15, 1.8));
-    float head = length((p - vec2(0.38, -0.18)) * vec2(1.9, 1.9));
-    if (body < 0.72 || head < 0.52) {
-      vec3 fur = v_variant < 0.5 ? vec3(0.66, 0.46, 0.26) : vec3(0.78, 0.74, 0.68);
-      outColor = vec4(fur * (0.92 - p.y * 0.18), 1.0);
-      return;
-    }
-    discard;
-  }
-
-  if (v_kind < 5.5) {
-    float b1 = length((p - vec2(-0.18, 0.22)) * vec2(1.3, 1.6));
-    float b2 = length((p - vec2(0.22, 0.28)) * vec2(1.5, 1.7));
-    float b3 = length((p - vec2(0.0, -0.08)) * vec2(1.4, 1.5));
-    if (b1 < 0.78 || b2 < 0.72 || b3 < 0.74) {
-      float facet = 0.82 - p.x * 0.24 - p.y * 0.20;
-      outColor = vec4(vec3(0.68, 0.67, 0.64) * facet, 1.0);
-      return;
-    }
-    discard;
-  }
-
-  if (v_kind < 6.5) {
-    if (v_variant < 1.5) {
-      if (abs(p.x + 0.18) < 0.08 && abs(p.y) < 0.62) {
-        outColor = vec4(0.95, 0.84, 0.35, 1.0);
-        return;
-      }
-      if (p.x >= -0.10 && p.x <= 0.48 && p.y >= -0.58 && p.y <= -0.10) {
-        outColor = vec4(0.98, 0.78, 0.18, 1.0);
-        return;
-      }
+  if (kind == 0) {
+    // Wood chips: crisp rectangular wood splinter with bevel light
+    if (abs(v_local.x) > 0.85 || abs(v_local.y) > 0.46) {
       discard;
     }
-    if (v_variant < 2.5) {
-      bool arch = abs(p.x) < 0.56 && p.y > -0.45 && p.y < 0.55 && (abs(p.x) > 0.36 || p.y < -0.22);
-      bool pick = abs(p.x - p.y * 0.7) < 0.11 && abs(p.y) < 0.48;
-      if (arch || pick) {
-        outColor = vec4(0.95, 0.66, 0.22, 1.0);
-        return;
-      }
-      discard;
-    }
-    if (v_variant < 5.5) {
-      float scaleW = v_variant < 3.5 ? 0.38 : (v_variant < 4.5 ? 0.54 : 0.72);
-      bool baseBox = abs(p.x) < scaleW && p.y >= 0.0 && p.y <= 0.62;
-      bool roofTri = p.y >= -0.56 && p.y < 0.02 && abs(p.x) <= scaleW * ((p.y + 0.58) / 0.60);
-      bool turret = v_variant > 4.5 && abs(abs(p.x) - 0.56) < 0.16 && p.y >= -0.48 && p.y <= 0.62;
-      if (baseBox || roofTri || turret) {
-        vec3 badgeCol = v_variant > 4.5 ? vec3(1.0, 0.88, 0.36) : vec3(0.94, 0.82, 0.44);
-        float rim = (abs(p.x) > scaleW - 0.10 || p.y > 0.50) ? 0.72 : 1.05;
-        outColor = vec4(badgeCol * rim, 1.0);
-        return;
-      }
-      discard;
-    }
-    float ring = abs(length(p) - 0.62);
-    bool crossV = abs(p.x) < 0.10 && abs(p.y) < 0.52;
-    bool crossH = abs(p.y + 0.12) < 0.09 && abs(p.x) < 0.38;
-    if (ring < 0.11 || crossV || crossH) {
-      outColor = vec4(0.32, 0.84, 1.0, 1.0);
-      return;
-    }
-    discard;
-  }
-
-  if (v_kind < 7.5) {
-    if (abs(p.x) < 0.68 && abs(p.y) < 0.58) {
-      vec3 wcol = mod(v_variant, 3.0) < 1.0
-        ? vec3(0.76, 0.56, 0.28)
-        : (mod(v_variant, 3.0) < 2.0 ? vec3(0.78, 0.77, 0.74) : vec3(0.92, 0.78, 0.24));
-      outColor = vec4(wcol * (0.95 - p.y * 0.2), 1.0);
-      return;
-    }
-    discard;
-  }
-
-  if (v_kind < 8.5) {
-    float head = length((p - vec2(0.0, -0.52)) * vec2(2.2, 2.2));
-    bool tunic = abs(p.x) < 0.34 && p.y >= -0.26 && p.y <= 0.45;
-    float stride = sin(u_timeSec * 12.0) * 0.12;
-    bool legs = (abs(p.x - 0.14 - stride) < 0.09 || abs(p.x + 0.14 + stride) < 0.09) && p.y > 0.42 && p.y < 0.88;
-    if (v_variant > 0.5 && abs(p.x) < 0.30 && p.y >= -0.34 && p.y <= -0.02) {
-      outColor = vec4(0.86, 0.68, 0.34, 1.0);
-      return;
-    }
-    if (head < 0.52) {
-      outColor = vec4(0.92, 0.74, 0.58, 1.0);
-      return;
-    }
-    if (tunic) {
-      vec3 team = v_owner < 0.5 ? vec3(0.22, 0.48, 0.90) : vec3(0.90, 0.74, 0.20);
-      outColor = vec4(team * (1.0 - p.x * 0.2), 1.0);
-      return;
-    }
-    if (legs) {
-      outColor = vec4(0.38, 0.26, 0.16, 1.0);
-      return;
-    }
-    discard;
-  }
-
-  if (v_kind < 9.5) {
-    float body = length((p - vec2(0.0, 0.10)) * vec2(1.15, 1.8));
-    float neck = length((p - vec2(0.42, -0.25)) * vec2(2.0, 1.6));
-    bool ears = abs(p.x - 0.48) < 0.08 && p.y >= -0.68 && p.y <= -0.38;
-    if (v_variant > 0.5 && abs(p.x) < 0.28 && p.y >= -0.26 && p.y <= 0.10) {
-      outColor = vec4(0.82, 0.60, 0.26, 1.0);
-      return;
-    }
-    if (body < 0.75 || neck < 0.55 || ears) {
-      outColor = vec4(vec3(0.56, 0.53, 0.50) * (0.95 - p.y * 0.18), 1.0);
-      return;
-    }
-    discard;
-  }
-
-  if (v_kind > 10.5 && v_kind < 11.5) {
-    // Kind 7: Procedural isometric nation architecture for all 32 building types.
-    // v_dir selects the nation palette (0 Roman, 1 Viking, 2 Nubian, 3 Asian);
-    // v_variant selects the building kind silhouette category.
-    vec3 wall;
-    vec3 roof;
-    vec3 trim;
-    if (v_dir < 0.5) {
-      wall = vec3(0.81, 0.77, 0.67);
-      roof = vec3(0.69, 0.23, 0.15);
-      trim = vec3(0.89, 0.74, 0.32);
-    } else if (v_dir < 1.5) {
-      wall = vec3(0.49, 0.42, 0.32);
-      roof = vec3(0.26, 0.36, 0.47);
-      trim = vec3(0.77, 0.66, 0.46);
-    } else if (v_dir < 2.5) {
-      wall = vec3(0.83, 0.69, 0.46);
-      roof = vec3(0.62, 0.38, 0.21);
-      trim = vec3(0.37, 0.61, 0.59);
-    } else {
-      wall = vec3(0.74, 0.67, 0.54);
-      roof = vec3(0.22, 0.40, 0.31);
-      trim = vec3(0.84, 0.62, 0.25);
-    }
-
-    float sideShade = p.x < 0.0 ? 1.08 : 0.82;
-    // Shared shadow/base plinth
-    if (p.y > 0.78 && abs(p.x) < 0.78) {
-      outColor = vec4(0.12, 0.14, 0.10, 0.55);
-      return;
-    }
-
-    // Tower / military buildings (Barracks=27, Guardhouse=28, Watchtower=29,
-    // Fortress=30, ScoutTower=31) and Headquarters/Warehouse/Harbor (0..2).
-    bool isTower = v_variant > 26.5 && v_variant < 31.5;
-    bool isStorage = v_variant < 2.5;
-    bool isMine = v_variant > 16.5 && v_variant < 20.5;
-    bool isFarm = v_variant > 8.5 && v_variant < 9.5 || v_variant > 11.5 && v_variant < 13.5 || v_variant > 15.5 && v_variant < 17.5;
-
-    if (isMine) {
-      // Timber-framed mine portal with glowing ore hint.
-      bool portal = abs(p.x) < 0.62 && p.y > -0.25 && p.y < 0.78;
-      if (portal) {
-        if (abs(p.x) < 0.40 && p.y > 0.05) {
-          outColor = vec4(0.08, 0.07, 0.06, 1.0);
-          // ore vein color per mine type
-          float vein = smoothstep(0.35, 0.0, abs(p.x) - 0.16 * (p.y - 0.35));
-          vec3 ore = v_variant < 17.5 ? vec3(0.10, 0.10, 0.11)
-                   : v_variant < 18.5 ? vec3(0.62, 0.34, 0.18)
-                   : v_variant < 19.5 ? vec3(0.95, 0.78, 0.22)
-                   : vec3(0.82, 0.82, 0.78);
-          if (vein > 0.4 && fract(p.y * 21.0 + p.x * 9.0) > 0.55) {
-            outColor = vec4(ore, 1.0);
-          }
-          return;
-        }
-        vec3 timber = vec3(0.42, 0.28, 0.15) * sideShade;
-        outColor = vec4(timber, 1.0);
-        return;
-      }
-      float roofY = -0.58;
-      if (p.y > roofY && p.y < -0.15 && abs(p.x) < 0.68 * ((p.y - roofY) / 0.43 + 0.1)) {
-        outColor = vec4(roof * 0.9 * sideShade, 1.0);
-        return;
-      }
-      discard;
-    }
-
-    if (isTower) {
-      float width = v_variant > 29.5 ? 0.66 : (v_variant > 28.5 ? 0.54 : (v_variant > 27.5 ? 0.44 : 0.58));
-      float top = v_variant > 30.5 ? -0.58 : -0.30;
-      bool body = abs(p.x) < width && p.y > top && p.y < 0.78;
-      if (body) {
-        float courses = step(0.16, fract(p.y * 10.0)) * 0.06;
-        vec3 stone = wall * sideShade + courses;
-        if (v_variant > 30.5) {
-          // Scout tower open timber lookout platform
-          stone = mix(vec3(0.42, 0.30, 0.17), stone, 0.35);
-          if (p.y > -0.10 && p.y < 0.18) stone = trim * 0.9;
-        }
-        if (abs(p.x) < width * 0.22 && p.y > 0.42) {
-          stone = vec3(0.20, 0.14, 0.09);
-        }
-        outColor = vec4(stone, 1.0);
-        return;
-      }
-      // Crenellated top / pointed tower roof
-      if (v_variant > 30.5) {
-        if (p.y > top - 0.22 && p.y <= top && abs(p.x) < width * 1.35) {
-          outColor = vec4(roof * sideShade, 1.0);
-          return;
-        }
-      } else {
-        bool battle = p.y > top - 0.20 && p.y <= top && abs(p.x) < width + 0.12;
-        bool merlon = p.y > top - 0.20 && p.y <= top - 0.02 && abs(fract(p.x * 7.0) - 0.5) < 0.24;
-        if (battle && (merlon || p.y < top - 0.10)) {
-          outColor = vec4(wall * 0.92 * sideShade, 1.0);
-          return;
-        }
-        if (p.y > top - 0.50 && p.y <= top - 0.18 && abs(p.x) < width * 1.05) {
-          outColor = vec4(roof * sideShade, 1.0);
-          return;
-        }
-      }
-      discard;
-    }
-
-    if (isStorage) {
-      // Keep / warehouse with timbered gate and nation roof.
-      bool body = abs(p.x) < 0.76 && p.y > -0.05 && p.y < 0.80;
-      if (body) {
-        float courses = step(0.15, fract(p.y * 9.0)) * 0.07;
-        vec3 stone = wall * sideShade + courses;
-        if (abs(p.x) < 0.20 && p.y > 0.30) stone = vec3(0.26, 0.17, 0.10);
-        if (v_variant > 1.5 && p.y > 0.55) stone = mix(stone, vec3(0.18, 0.42, 0.62), 0.5);
-        outColor = vec4(stone, 1.0);
-        return;
-      }
-      float roofHalfW = 0.84 * ((p.y + 0.82) / 0.77);
-      if (p.y >= -0.82 && p.y <= -0.02 && abs(p.x) <= roofHalfW) {
-        float shingle = 0.92 + 0.10 * sin(p.y * 36.0 + p.x * 11.0);
-        outColor = vec4(roof * shingle * sideShade, 1.0);
-        return;
-      }
-      if (abs(p.x) < 0.06 && p.y > -1.02 && p.y <= -0.72) {
-        outColor = vec4(trim, 1.0);
-        return;
-      }
-      discard;
-    }
-
-    // Farm / barn or regular production house.
-    float wallW = isFarm ? 0.74 : 0.64;
-    float wallTop = isFarm ? -0.08 : -0.02;
-    if (abs(p.x) < wallW && p.y > wallTop && p.y < 0.78) {
-      float timber = step(0.82, fract(p.y * 7.0)) * 0.12;
-      vec3 body = wall * sideShade * (1.0 - timber * 0.35);
-      if (abs(p.x) < 0.16 && p.y > 0.36) body = vec3(0.24, 0.16, 0.09);
-      // Window glints
-      if (p.y > 0.10 && p.y < 0.30 && abs(abs(p.x) - 0.36) < 0.10) {
-        body = vec3(0.98, 0.86, 0.48);
-      }
-      outColor = vec4(body, 1.0);
-      return;
-    }
-    float roofTop = isFarm ? -0.76 : -0.66;
-    float roofHalfW2 = (wallW + 0.06) * ((p.y - roofTop) / (wallTop - roofTop + 0.05));
-    if (p.y >= roofTop && p.y <= wallTop + 0.04 && abs(p.x) <= roofHalfW2) {
-      float shingle = 0.92 + 0.10 * sin(p.y * 34.0 + p.x * 13.0);
-      vec3 roofCol = roof * shingle * sideShade;
-      if (v_dir > 2.5) {
-        // Asian curved pagoda eaves
-        float curve = 0.10 * sin((p.y - roofTop) * 9.0);
-        roofCol *= 0.92 + 0.12 * cos(p.x * 10.0 + curve);
-      }
-      outColor = vec4(roofCol, 1.0);
-      return;
-    }
-    // Chimney
-    if (abs(p.x - wallW * 0.55) < 0.09 && p.y > roofTop - 0.10 && p.y < roofTop + 0.22) {
-      outColor = vec4(mix(wall, roof, 0.35), 1.0);
-      return;
-    }
-    discard;
-  }
-
-  if (v_kind > 11.5 && v_kind < 12.5) {
-    // Outdoor settler with role-specific hat/tunic and 6-way facing
-    float sway = sin(u_timeSec * 11.0 + v_variant * 1.7) * (v_variant > 0.5 && v_variant < 8.5 ? 0.07 : 0.02);
-    float stride = sin(u_timeSec * 13.0 + v_dir) * 0.10;
-    bool legs = (abs(p.x - 0.13 - stride) < 0.08 || abs(p.x + 0.13 + stride) < 0.08) && p.y > 0.42 && p.y < 0.88;
-    bool body = abs(p.x - sway) < 0.32 && p.y >= -0.28 && p.y <= 0.46;
-    vec2 headP = vec2(p.x - sway * 1.4, p.y + 0.52);
-    float head = length(headP * vec2(1.9, 1.9));
-    if (legs) {
-      outColor = vec4(0.36, 0.25, 0.16, 1.0);
-      return;
-    }
-    if (body) {
-      vec3 tunic;
-      if (v_variant < 0.5) tunic = vec3(0.80, 0.62, 0.24);       // Planierer
-      else if (v_variant < 1.5) tunic = vec3(0.72, 0.44, 0.20);  // Bauarbeiter
-      else if (v_variant < 2.5) tunic = vec3(0.24, 0.50, 0.24);  // Förster
-      else if (v_variant < 3.5) tunic = vec3(0.48, 0.30, 0.16);  // Holzfäller
-      else if (v_variant < 4.5) tunic = vec3(0.78, 0.68, 0.28);  // Bauer
-      else if (v_variant < 5.5) tunic = vec3(0.55, 0.55, 0.58);  // Steinmetz
-      else if (v_variant < 6.5) tunic = vec3(0.28, 0.48, 0.72);  // Fischer
-      else if (v_variant < 7.5) tunic = vec3(0.40, 0.46, 0.24);  // Jäger
-      else if (v_variant < 8.5) tunic = vec3(0.46, 0.36, 0.62);  // Geologe
-      else tunic = vec3(0.74, 0.30, 0.30);                        // Kundschafter
-      outColor = vec4(tunic * (1.0 - p.x * 0.18), 1.0);
-      return;
-    }
-    if (head < 0.54) {
-      vec3 hat = v_variant > 8.5 ? vec3(0.78, 0.22, 0.20)
-               : (v_variant > 7.5 ? vec3(0.32, 0.26, 0.44)
-               : (v_variant > 6.5 ? vec3(0.26, 0.38, 0.24) : vec3(0.68, 0.52, 0.34)));
-      if (headP.y < -0.20) {
-        outColor = vec4(hat, 1.0);
-        return;
-      }
-      outColor = vec4(0.93, 0.75, 0.58, 1.0);
-      return;
-    }
-    // Tool / work prop silhouette (axe, pickaxe, rod, bow) depending on role
-    if (v_variant > 2.5 && v_variant < 3.5 && abs(p.x - 0.42) < 0.07 && p.y > -0.50 && p.y < 0.28) {
-      outColor = vec4(0.76, 0.72, 0.68, 1.0);
-      return;
-    }
-    if (v_variant > 4.5 && v_variant < 5.5 && abs(p.x + 0.42) < 0.08 && p.y > -0.46 && p.y < 0.22) {
-      outColor = vec4(0.52, 0.52, 0.56, 1.0);
-      return;
-    }
-    if (v_variant > 5.5 && v_variant < 6.5 && abs(p.x + 0.40 - p.y * 0.4) < 0.05 && p.y > -0.72 && p.y < 0.1) {
-      outColor = vec4(0.62, 0.48, 0.26, 1.0);
-      return;
-    }
-    discard;
-  }
-
-  if (v_kind > 12.5 && v_kind < 13.5) {
-    // Four visible construction scaffold stages (v_variant 1..4)
-    float stage = v_variant;
-    vec3 wood = vec3(0.52, 0.36, 0.19);
-    bool poles = abs(abs(p.x) - 0.58) < 0.055 && p.y > -0.20 - stage * 0.14 && p.y < 0.82;
-    bool mid = abs(p.x) < 0.60 && abs(p.y - (0.78 - stage * 0.24)) < 0.055;
-    bool rafters = stage > 1.5 && p.y > -0.20 - stage * 0.14 && p.y < -0.10 - stage * 0.14 && abs(p.x) < 0.70;
-    bool planks = stage > 2.5 && p.y > -0.58 + (4.0 - stage) * 0.10 && p.y < -0.48 + (4.0 - stage) * 0.10 && abs(p.x) < 0.70;
-    if (poles || mid || rafters || planks) {
-      outColor = vec4(wood * (1.0 - p.y * 0.15), 1.0);
-      return;
-    }
-    if (stage > 3.5 && abs(p.x) < 0.72 && p.y > -0.28 && p.y < 0.12) {
-      outColor = vec4(0.82, 0.32, 0.22, 0.85);
-      return;
-    }
-    discard;
-  }
-
-  if (v_kind > 13.5 && v_kind < 14.5) {
-    // Grain field lifecycle: 0 Gesät, 1 Wachsend, 2 Reif, 3 Abgeerntet
-    if (abs(p.x) < 0.90 && abs(p.y) < 0.78) {
-      vec3 base = v_variant < 0.5 ? vec3(0.42, 0.30, 0.18)
-                : (v_variant < 1.5 ? vec3(0.34, 0.52, 0.22)
-                : (v_variant < 2.5 ? vec3(0.82, 0.68, 0.24) : vec3(0.56, 0.46, 0.28)));
-      float rows = step(0.5, fract(p.x * 8.0 + p.y * 2.0)) * 0.12;
-      if (v_variant > 0.5 && v_variant < 2.5) {
-        // vertical crop stalks
-        float stalk = step(0.62, fract(p.x * 9.0)) * 0.35 * (v_variant < 1.5 ? 0.7 : 1.0);
-        base += vec3(stalk * 0.7, stalk, 0.0);
-      }
-      outColor = vec4(base + rows, 1.0);
-      return;
-    }
-    discard;
-  }
-
-  if (v_kind > 14.5 && v_kind < 15.5) {
-    // Geologist resource sign: coal black, iron rust, gold yellow, granite white, water blue, empty grey.
-    if (abs(p.x) < 0.08 && p.y > -0.20 && p.y < 0.88) {
-      outColor = vec4(0.46, 0.32, 0.18, 1.0);
-      return;
-    }
-    if (abs(p.x) < 0.50 && p.y >= -0.72 && p.y <= -0.12) {
-      vec3 board = v_variant < 0.5 ? vec3(0.62, 0.62, 0.62)
-                 : (v_variant < 1.5 ? vec3(0.10, 0.10, 0.11)
-                 : (v_variant < 2.5 ? vec3(0.68, 0.36, 0.18)
-                 : (v_variant < 3.5 ? vec3(0.96, 0.78, 0.20)
-                 : (v_variant < 4.5 ? vec3(0.88, 0.88, 0.84) : vec3(0.24, 0.60, 0.92)))));
-      // Deposit size dots (dir: 0 empty, 1 small, 2 medium, 3 large)
-      if (v_dir > 0.5 && abs(p.y + 0.42) < 0.10) {
-        float dot = abs(length(vec2(p.x + 0.24, p.y + 0.42)) - 0.07);
-        float dot2 = abs(length(vec2(p.x, p.y + 0.42)) - 0.07);
-        float dot3 = abs(length(vec2(p.x - 0.24, p.y + 0.42)) - 0.07);
-        if (dot < 0.05 || (v_dir > 1.5 && dot2 < 0.05) || (v_dir > 2.5 && dot3 < 0.05)) {
-          outColor = vec4(0.08, 0.08, 0.08, 1.0);
-          return;
-        }
-      }
-      if (v_dir < 0.5 && abs(p.x) < 0.12 && abs(p.y + 0.42) < 0.02) {
-        outColor = vec4(0.20, 0.20, 0.20, 1.0);
-        return;
-      }
-      outColor = vec4(board, 1.0);
-      return;
-    }
-    discard;
-  }
-
-  if (v_kind > 15.5 && v_kind < 16.5) {
-    // Kind 16: visible border stone obelisk with player-colored band
-    float w = v_variant > 2.5 ? 0.42 : (v_variant > 1.5 ? 0.36 : 0.30);
-    bool body = abs(p.x) < w && p.y > -0.55 && p.y < 0.86;
-    bool cap = p.y >= -0.78 && p.y < -0.48 && abs(p.x) < w * 0.75;
-    if (body || cap) {
-      vec3 stone = vec3(0.62, 0.64, 0.68) * (p.x < 0.0 ? 1.08 : 0.82);
-      if (p.y > 0.20 && p.y < 0.40) {
-        vec3 team = v_variant < 1.5 ? vec3(0.86, 0.22, 0.18)
-                  : (v_variant < 2.5 ? vec3(0.24, 0.44, 0.88)
-                  : (v_variant < 3.5 ? vec3(0.92, 0.74, 0.20) : vec3(0.26, 0.72, 0.42)));
-        stone = team;
-      }
-      outColor = vec4(stone, 1.0);
-      return;
-    }
-    discard;
-  }
-
-  if (v_kind > 16.5 && v_kind < 17.5) {
-    // Kind 17: burning ruin with animated rising smoke
-    float rubble = length(vec2(p.x * 0.80, (p.y - 0.55) * 1.9));
-    if (rubble < 0.62) {
-      vec3 charred = v_variant > 0.5 ? vec3(0.30, 0.20, 0.15) : vec3(0.25, 0.22, 0.20);
-      outColor = vec4(charred * (0.95 - p.y * 0.25), 1.0);
-      return;
-    }
-    // Smoke puffs
-    for (int i = 0; i < 3; i++) {
-      float fi = float(i);
-      float rise = fract(u_timeSec * (0.22 + fi * 0.07) + fi * 0.31);
-      vec2 c = vec2(sin(fi * 2.1 + u_timeSec * 0.7) * 0.16, -0.20 - rise * 0.65);
-      float r = 0.18 + rise * 0.24;
-      float d = length((p - c) * vec2(1.3, 1.0));
-      if (d < r) {
-        float alpha = (1.0 - rise) * 0.60 * smoothstep(r, r * 0.4, d);
-        outColor = vec4(0.20, 0.19, 0.18, alpha);
-        return;
-      }
-    }
-    discard;
-  }
-
-  if (v_kind > 17.5 && v_kind < 18.5) {
-    // Kind 18: crossed swords for an active 1v1 flag duel
-    bool blade1 = abs(p.x - p.y) < 0.10 && abs(p.x) < 0.58 && abs(p.y) < 0.58;
-    bool blade2 = abs(p.x + p.y) < 0.10 && abs(p.x) < 0.58 && abs(p.y) < 0.58;
-    if (blade1 || blade2) {
-      vec3 steel = vec3(0.86, 0.88, 0.92) * (1.0 - p.y * 0.15);
-      outColor = vec4(steel, 1.0);
-      return;
-    }
-    if (abs(p.x) < 0.11 && abs(p.y + 0.58) < 0.10) {
-      outColor = vec4(v_variant < 0.5 ? vec3(0.86, 0.24, 0.20) : vec3(0.24, 0.46, 0.88), 1.0);
-      return;
-    }
-    discard;
-  }
-
-  if (v_kind > 18.5 && v_kind < 19.5) {
-    // Kind 19: ballistic stone projectile
-    float ball = length(p);
-    if (ball < 0.72) {
-      vec3 stone = vec3(0.46, 0.45, 0.43) * (1.05 - ball * 0.35 - p.y * 0.15);
-      outColor = vec4(stone, 1.0);
-      return;
-    }
-    discard;
-  }
-
-  if (v_kind > 19.5 && v_kind < 20.5) {
-    // Kind 20: frozen ghost building remembered in explored fog of war
-    bool tower = v_variant > 26.5 && v_variant < 31.5;
-    float w = tower ? 0.42 : 0.62;
-    float top = tower ? -0.34 : -0.02;
-    bool body = abs(p.x) < w && p.y > top && p.y < 0.78;
-    float roofTop = tower ? -0.78 : -0.68;
-    float roofHalf = (w + 0.06) * ((p.y - roofTop) / (top - roofTop + 0.05));
-    bool roof = p.y >= roofTop && p.y <= top + 0.04 && abs(p.x) <= roofHalf;
-    if (body || roof) {
-      outColor = vec4(0.50, 0.62, 0.74, 0.55);
-      return;
-    }
-    discard;
-  }
-
-  float hull = length((p - vec2(0.0, 0.22)) * vec2(0.95, 2.3));
-  if (hull < 0.82 && p.y > -0.05) {
-    outColor = vec4(vec3(0.52, 0.34, 0.18) * (1.0 - p.y * 0.2), 1.0);
+    float bevel = v_local.y < 0.0 ? 1.12 : 0.84;
+    float a = fade * 0.95;
+    outColor = vec4(clamp(v_rgb * bevel, 0.0, 1.0) * a, a);
     return;
   }
-  if (abs(p.x) < 0.22 && p.y >= -0.45 && p.y <= 0.05) {
-    outColor = vec4(0.22, 0.48, 0.90, 1.0);
+
+  float r = length(v_local);
+  if (r > 1.0) {
+    discard;
+  }
+
+  if (kind == 1) {
+    // Forge sparks: incandescent emissive additive glow!
+    float core = pow(1.0 - r, 2.2) * fade;
+    vec3 sparkCol = mix(v_rgb, vec3(1.0, 0.96, 0.82), smoothstep(0.45, 0.0, r));
+    outColor = vec4(sparkCol * core * 1.65, core * 0.22);
     return;
   }
-  discard;
+
+  // Stone dust (2), Chimney smoke (3), Ruin smoke (4): soft billowy puff
+  float puff = smoothstep(1.0, 0.15, r) * sin(clamp(v_age01, 0.02, 0.98) * 3.14159265);
+  float maxAlpha = kind == 2 ? 0.52 : (kind == 3 ? 0.44 : 0.62);
+  float a = puff * maxAlpha;
+  if (a < 0.01) {
+    discard;
+  }
+  outColor = vec4(v_rgb * a, a);
 }
 `;
 
@@ -940,6 +539,7 @@ export class WebGl2Renderer {
   private readonly gl: WebGL2RenderingContext;
   private readonly terrainProg: WebGLProgram;
   private readonly spriteProg: WebGLProgram;
+  private readonly particleProg: WebGLProgram;
 
   private readonly terrainVao: WebGLVertexArrayObject;
   private readonly terrainVbo: WebGLBuffer;
@@ -953,7 +553,16 @@ export class WebGl2Renderer {
   private readonly spriteQuadVbo: WebGLBuffer;
   private readonly spriteInstVbo: WebGLBuffer;
 
+  private readonly particleVao: WebGLVertexArrayObject;
+  private readonly particleInstVbo: WebGLBuffer;
+
   private readonly hdBiomeTexArray: WebGLTexture;
+  private readonly spriteAtlasTexArray: WebGLTexture;
+  private readonly origSpriteMaskTex: WebGLTexture;
+  private readonly origSpriteMaskBytes = new Uint8Array(256 * 8);
+  private importedSpriteSlots = 0;
+  private readonly spriteAtlasData: HdSpriteAtlasData;
+
   private readonly origIndexedTex: WebGLTexture;
   private readonly origPaletteTex: WebGLTexture;
   private origAtlas: OriginalIndexedAtlasData;
@@ -972,6 +581,7 @@ export class WebGl2Renderer {
     this.gl = gl;
     this.terrainProg = compileProgram(gl, TERRAIN_VS, TERRAIN_FS);
     this.spriteProg = compileProgram(gl, SPRITE_VS, SPRITE_FS);
+    this.particleProg = compileProgram(gl, PARTICLE_VS, PARTICLE_FS);
 
     const tVao = gl.createVertexArray()!;
     const tVbo = gl.createBuffer()!;
@@ -985,7 +595,7 @@ export class WebGl2Renderer {
     this.roadVao = rVao;
     this.roadVbo = rVbo;
 
-    // Upload 11-layer HD procedural biome TEXTURE_2D_ARRAY
+    // 1. Upload 11-layer HD procedural biome TEXTURE_2D_ARRAY
     const hdTex = gl.createTexture()!;
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, hdTex);
     const hdPixels = buildProceduralHdBiomeArray();
@@ -1008,13 +618,57 @@ export class WebGl2Renderer {
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.REPEAT);
     this.hdBiomeTexArray = hdTex;
 
-    // Upload clean-room 256-color indexed retro fallback + dynamic 256x1 CRNG palette texture
+    // 2. Upload 9-layer `1024x1024` HD + Original Cache Isometric Sprite Atlas TEXTURE_2D_ARRAY
+    this.spriteAtlasData = buildHdSpriteAtlas();
+    const sprTex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, sprTex);
+    gl.texImage3D(
+      gl.TEXTURE_2D_ARRAY,
+      0,
+      gl.RGBA8,
+      SPRITE_ATLAS_SIZE,
+      SPRITE_ATLAS_SIZE,
+      SPRITE_ATLAS_TOTAL_LAYERS,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      this.spriteAtlasData.pixels
+    );
+    gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    this.spriteAtlasTexArray = sprTex;
+
+    // 3. Upload `256 x 8` R8 override mask for imported `.LST` / `.BOB` sprites in Layer 8
+    const maskTex = gl.createTexture()!;
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.bindTexture(gl.TEXTURE_2D, maskTex);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.R8,
+      256,
+      8,
+      0,
+      gl.RED,
+      gl.UNSIGNED_BYTE,
+      this.origSpriteMaskBytes
+    );
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    this.origSpriteMaskTex = maskTex;
+
+    // 4. Upload clean-room 256-color indexed retro fallback + dynamic 256x1 CRNG palette texture
     this.origIndexedTex = gl.createTexture()!;
     this.origPaletteTex = gl.createTexture()!;
     this.origAtlas = buildCleanRoomIndexedRetroAtlas();
     this.uploadOriginalIndexedAtlas(this.origAtlas, false);
 
-    // Sprite instanced VAO
+    // 5. Sprite instanced VAO (`10` floats per instance)
     const sVao = gl.createVertexArray()!;
     const sQuad = gl.createBuffer()!;
     const sInst = gl.createBuffer()!;
@@ -1030,22 +684,72 @@ export class WebGl2Renderer {
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
 
     gl.bindBuffer(gl.ARRAY_BUFFER, sInst);
-    const instStride = 7 * 4;
+    const sStride = SPRITE_STRIDE_FLOATS * 4;
     gl.enableVertexAttribArray(1);
-    gl.vertexAttribPointer(1, 2, gl.FLOAT, false, instStride, 0);
+    gl.vertexAttribPointer(1, 2, gl.FLOAT, false, sStride, 0); // i_worldPos
     gl.vertexAttribDivisor(1, 1);
 
-    for (let i = 0; i < 5; i++) {
-      const loc = 2 + i;
-      gl.enableVertexAttribArray(loc);
-      gl.vertexAttribPointer(loc, 1, gl.FLOAT, false, instStride, (2 + i) * 4);
-      gl.vertexAttribDivisor(loc, 1);
-    }
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 2, gl.FLOAT, false, sStride, 2 * 4); // i_drawSize
+    gl.vertexAttribDivisor(2, 1);
+
+    gl.enableVertexAttribArray(3);
+    gl.vertexAttribPointer(3, 1, gl.FLOAT, false, sStride, 4 * 4); // i_anchorY
+    gl.vertexAttribDivisor(3, 1);
+
+    gl.enableVertexAttribArray(4);
+    gl.vertexAttribPointer(4, 1, gl.FLOAT, false, sStride, 5 * 4); // i_layer
+    gl.vertexAttribDivisor(4, 1);
+
+    gl.enableVertexAttribArray(5);
+    gl.vertexAttribPointer(5, 3, gl.FLOAT, false, sStride, 6 * 4); // i_uvRect
+    gl.vertexAttribDivisor(5, 1);
+
+    gl.enableVertexAttribArray(6);
+    gl.vertexAttribPointer(6, 1, gl.FLOAT, false, sStride, 9 * 4); // i_owner
+    gl.vertexAttribDivisor(6, 1);
+
+    // 6. Particle instanced VAO (`9` floats per instance, sharing `sQuad`)
+    const pVao = gl.createVertexArray()!;
+    const pInst = gl.createBuffer()!;
+    gl.bindVertexArray(pVao);
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, sQuad);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, pInst);
+    const pStride = PARTICLE_INSTANCE_FLOATS * 4;
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 2, gl.FLOAT, false, pStride, 0); // i_worldPos
+    gl.vertexAttribDivisor(1, 1);
+
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 1, gl.FLOAT, false, pStride, 2 * 4); // i_sizePx
+    gl.vertexAttribDivisor(2, 1);
+
+    gl.enableVertexAttribArray(3);
+    gl.vertexAttribPointer(3, 1, gl.FLOAT, false, pStride, 3 * 4); // i_kind
+    gl.vertexAttribDivisor(3, 1);
+
+    gl.enableVertexAttribArray(4);
+    gl.vertexAttribPointer(4, 1, gl.FLOAT, false, pStride, 4 * 4); // i_age01
+    gl.vertexAttribDivisor(4, 1);
+
+    gl.enableVertexAttribArray(5);
+    gl.vertexAttribPointer(5, 1, gl.FLOAT, false, pStride, 5 * 4); // i_angle
+    gl.vertexAttribDivisor(5, 1);
+
+    gl.enableVertexAttribArray(6);
+    gl.vertexAttribPointer(6, 3, gl.FLOAT, false, pStride, 6 * 4); // i_rgb
+    gl.vertexAttribDivisor(6, 1);
 
     gl.bindVertexArray(null);
     this.spriteVao = sVao;
     this.spriteQuadVbo = sQuad;
     this.spriteInstVbo = sInst;
+    this.particleVao = pVao;
+    this.particleInstVbo = pInst;
   }
 
   private configureTerrainVertexLayout(vao: WebGLVertexArrayObject, vbo: WebGLBuffer): void {
@@ -1054,30 +758,38 @@ export class WebGl2Renderer {
     gl.bindVertexArray(vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
     gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, stride, 0); // a_pos
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, stride, 0);
     gl.enableVertexAttribArray(1);
-    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, stride, 2 * 4); // a_color
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, stride, 2 * 4);
     gl.enableVertexAttribArray(2);
-    gl.vertexAttribPointer(2, 1, gl.FLOAT, false, stride, 5 * 4); // a_shade
+    gl.vertexAttribPointer(2, 1, gl.FLOAT, false, stride, 5 * 4);
     gl.enableVertexAttribArray(3);
-    gl.vertexAttribPointer(3, 1, gl.FLOAT, false, stride, 6 * 4); // a_shadow
+    gl.vertexAttribPointer(3, 1, gl.FLOAT, false, stride, 6 * 4);
     gl.enableVertexAttribArray(4);
-    gl.vertexAttribPointer(4, 1, gl.FLOAT, false, stride, 7 * 4); // a_biome
+    gl.vertexAttribPointer(4, 1, gl.FLOAT, false, stride, 7 * 4);
     gl.enableVertexAttribArray(5);
-    gl.vertexAttribPointer(5, 1, gl.FLOAT, false, stride, 8 * 4); // a_water
+    gl.vertexAttribPointer(5, 1, gl.FLOAT, false, stride, 8 * 4);
     gl.enableVertexAttribArray(6);
-    gl.vertexAttribPointer(6, 1, gl.FLOAT, false, stride, 9 * 4); // a_coastFoam
+    gl.vertexAttribPointer(6, 1, gl.FLOAT, false, stride, 9 * 4);
     gl.enableVertexAttribArray(7);
-    gl.vertexAttribPointer(7, 1, gl.FLOAT, false, stride, 10 * 4); // a_fogVis
+    gl.vertexAttribPointer(7, 1, gl.FLOAT, false, stride, 10 * 4);
     gl.enableVertexAttribArray(8);
-    gl.vertexAttribPointer(8, 2, gl.FLOAT, false, stride, 11 * 4); // a_uv
+    gl.vertexAttribPointer(8, 2, gl.FLOAT, false, stride, 11 * 4);
     gl.enableVertexAttribArray(9);
-    gl.vertexAttribPointer(9, 1, gl.FLOAT, false, stride, 13 * 4); // a_baryId
+    gl.vertexAttribPointer(9, 1, gl.FLOAT, false, stride, 13 * 4);
     gl.bindVertexArray(null);
   }
 
   public backendName(): string {
     return "webgl2";
+  }
+
+  public getHdSpriteAtlasData(): HdSpriteAtlasData {
+    return this.spriteAtlasData;
+  }
+
+  public importedOriginalSpriteCount(): number {
+    return this.importedSpriteSlots;
   }
 
   public setOriginalXbrzMode(enabled: boolean): void {
@@ -1090,6 +802,85 @@ export class WebGl2Renderer {
 
   public hasImportedOriginalTexture(): boolean {
     return this.origIsImportedLbm;
+  }
+
+  /**
+   * Blit a decoded original `.LST` or `.BOB` RGBA8 sprite into Layer 8's `(hdLayer, cellIndex)` slot
+   * so `Original 1.51 (xBRZ)` mode renders genuine local Gold sprites with dynamic player colors & xBRZ!
+   */
+  public uploadOriginalSpriteToSlot(
+    hdLayer: number,
+    cellIndex: number,
+    cellPx: 64 | 128,
+    spriteW: number,
+    spriteH: number,
+    rgba: Uint8Array
+  ): boolean {
+    if (hdLayer < 0 || hdLayer >= 8 || spriteW <= 0 || spriteH <= 0) {
+      return false;
+    }
+    const grid = SPRITE_ATLAS_SIZE / cellPx;
+    const maxCells = grid * grid;
+    if (cellIndex < 0 || cellIndex >= maxCells) {
+      return false;
+    }
+
+    const cellBuf = new Uint8Array(cellPx * cellPx * 4);
+    const copyW = Math.min(cellPx, spriteW);
+    const copyH = Math.min(cellPx, spriteH);
+    const dstX0 = Math.floor((cellPx - copyW) * 0.5);
+    const dstY0 = Math.max(0, cellPx - copyH - 4);
+    const srcX0 = Math.floor((spriteW - copyW) * 0.5);
+    const srcY0 = Math.floor((spriteH - copyH) * 0.5);
+
+    for (let y = 0; y < copyH; y++) {
+      for (let x = 0; x < copyW; x++) {
+        const si = ((srcY0 + y) * spriteW + (srcX0 + x)) * 4;
+        const di = ((dstY0 + y) * cellPx + (dstX0 + x)) * 4;
+        cellBuf[di] = rgba[si];
+        cellBuf[di + 1] = rgba[si + 1];
+        cellBuf[di + 2] = rgba[si + 2];
+        cellBuf[di + 3] = rgba[si + 3];
+      }
+    }
+
+    const col = cellIndex % grid;
+    const row = Math.floor(cellIndex / grid);
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.spriteAtlasTexArray);
+    gl.texSubImage3D(
+      gl.TEXTURE_2D_ARRAY,
+      0,
+      col * cellPx,
+      row * cellPx,
+      SPRITE_ATLAS_ORIG_LAYER,
+      cellPx,
+      cellPx,
+      1,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      cellBuf
+    );
+
+    const maskOffset = hdLayer * 256 + cellIndex;
+    if (this.origSpriteMaskBytes[maskOffset] === 0) {
+      this.origSpriteMaskBytes[maskOffset] = 255;
+      this.importedSpriteSlots++;
+    }
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.bindTexture(gl.TEXTURE_2D, this.origSpriteMaskTex);
+    gl.texSubImage2D(
+      gl.TEXTURE_2D,
+      0,
+      0,
+      0,
+      256,
+      8,
+      gl.RED,
+      gl.UNSIGNED_BYTE,
+      this.origSpriteMaskBytes
+    );
+    return true;
   }
 
   /** Upload a locally imported `TEX5/6/7.LBM` indexed texture + `CRNG` palette cycling table to GPU! */
@@ -1180,9 +971,11 @@ export class WebGl2Renderer {
     viewportW: number,
     viewportH: number,
     entities: Float32Array,
-    timeSec: number
+    timeSec: number,
+    particles?: Float32Array
   ): void {
     const gl = this.gl;
+    gl.disable(gl.BLEND);
     gl.clearColor(0.05, 0.16, 0.31, 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
@@ -1231,13 +1024,27 @@ export class WebGl2Renderer {
       }
     }
 
-    const instanceCount = Math.floor(entities.length / 7);
+    const instanceCount = Math.floor(entities.length / SPRITE_STRIDE_FLOATS);
     if (instanceCount > 0) {
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
       gl.useProgram(this.spriteProg);
       gl.uniform2f(gl.getUniformLocation(this.spriteProg, "u_camCenter"), camCenterX, camCenterY);
       gl.uniform1f(gl.getUniformLocation(this.spriteProg, "u_camZoom"), camZoom);
       gl.uniform2f(gl.getUniformLocation(this.spriteProg, "u_viewport"), viewportW, viewportH);
-      gl.uniform1f(gl.getUniformLocation(this.spriteProg, "u_timeSec"), timeSec);
+      gl.uniform1i(
+        gl.getUniformLocation(this.spriteProg, "u_originalXbrzMode"),
+        this.originalXbrzMode ? 1 : 0
+      );
+
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.spriteAtlasTexArray);
+      gl.uniform1i(gl.getUniformLocation(this.spriteProg, "u_spriteAtlas"), 3);
+
+      gl.activeTexture(gl.TEXTURE4);
+      gl.bindTexture(gl.TEXTURE_2D, this.origSpriteMaskTex);
+      gl.uniform1i(gl.getUniformLocation(this.spriteProg, "u_origSpriteMask"), 4);
 
       gl.bindVertexArray(this.spriteVao);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.spriteInstVbo);
@@ -1245,6 +1052,26 @@ export class WebGl2Renderer {
       gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, instanceCount);
     }
 
+    const particleCount = particles
+      ? Math.floor(particles.length / PARTICLE_INSTANCE_FLOATS)
+      : 0;
+    if (particles && particleCount > 0) {
+      gl.enable(gl.BLEND);
+      // Premultiplied alpha allows opaque wood chips, soft smoke & additive sparks in 1 draw call!
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+
+      gl.useProgram(this.particleProg);
+      gl.uniform2f(gl.getUniformLocation(this.particleProg, "u_camCenter"), camCenterX, camCenterY);
+      gl.uniform1f(gl.getUniformLocation(this.particleProg, "u_camZoom"), camZoom);
+      gl.uniform2f(gl.getUniformLocation(this.particleProg, "u_viewport"), viewportW, viewportH);
+
+      gl.bindVertexArray(this.particleVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.particleInstVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, particles, gl.DYNAMIC_DRAW);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, particleCount);
+    }
+
+    gl.disable(gl.BLEND);
     gl.bindVertexArray(null);
   }
 
@@ -1289,17 +1116,22 @@ export class WebGl2Renderer {
   public dispose(): void {
     const gl = this.gl;
     gl.deleteTexture(this.hdBiomeTexArray);
+    gl.deleteTexture(this.spriteAtlasTexArray);
+    gl.deleteTexture(this.origSpriteMaskTex);
     gl.deleteTexture(this.origIndexedTex);
     gl.deleteTexture(this.origPaletteTex);
     gl.deleteBuffer(this.terrainVbo);
     gl.deleteBuffer(this.roadVbo);
     gl.deleteBuffer(this.spriteQuadVbo);
     gl.deleteBuffer(this.spriteInstVbo);
+    gl.deleteBuffer(this.particleInstVbo);
     gl.deleteVertexArray(this.terrainVao);
     gl.deleteVertexArray(this.roadVao);
     gl.deleteVertexArray(this.spriteVao);
+    gl.deleteVertexArray(this.particleVao);
     gl.deleteProgram(this.terrainProg);
     gl.deleteProgram(this.spriteProg);
+    gl.deleteProgram(this.particleProg);
   }
 }
 

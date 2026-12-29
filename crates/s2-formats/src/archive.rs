@@ -93,6 +93,25 @@ impl LstArchive {
             .filter(|i| !matches!(i, ArchiveItem::Empty))
             .count()
     }
+
+    /// Return the first embedded `BobType = 5` palette inside this `.LST`, if present.
+    pub fn first_palette(&self) -> Option<&Palette256> {
+        self.items.iter().find_map(|item| match item {
+            ArchiveItem::Palette(pal) => Some(pal),
+            _ => None,
+        })
+    }
+
+    /// Return the sprite at `index`, if that slot contains a bitmap (`BitmapRle`, `BitmapPlayer`, `BitmapShadow`, or `BitmapRaw`).
+    pub fn sprite_at(&self, index: usize) -> Option<&IndexedSprite> {
+        match self.items.get(index)? {
+            ArchiveItem::BitmapRle(s)
+            | ArchiveItem::BitmapPlayer(s)
+            | ArchiveItem::BitmapShadow(s)
+            | ArchiveItem::BitmapRaw(s) => Some(s),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
