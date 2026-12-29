@@ -6,4 +6,5 @@ license.workspace = true
 description = "Deterministic Settlers II world, economy, logistics, military, and campaign simulation"
 
 [dependencies]
+s2-formats = { path = "../s2-formats" }
 serde.workspace = true

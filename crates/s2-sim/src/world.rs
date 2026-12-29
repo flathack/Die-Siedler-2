@@ -3,6 +3,7 @@
 use crate::hash::CanonicalHasher;
 use crate::hex::{step_toroidal, HexDir, HexNode};
 use crate::rng::DeterministicRng;
+use s2_formats::{LandscapeType, WldMap};
 use serde::{Deserialize, Serialize};
 
 /// Simulation runs at 20 deterministic ticks per second (50 ms fixed timestep).
@@ -195,6 +196,85 @@ impl SimWorld {
         }
     }
 
+    /// Construct a deterministic `SimWorld` directly from a parsed Settlers II `.WLD` / `.SWD` map.
+    pub fn from_wld_map(map: &WldMap, seed: u64) -> Self {
+        let w = map.width;
+        let h = map.height;
+        let count = (w as usize) * (h as usize);
+        let mut rng = DeterministicRng::new(seed);
+
+        let heights = map.blocks.heights.clone();
+        let mut tri_up = Vec::with_capacity(count);
+        let mut tri_down = Vec::with_capacity(count);
+        for i in 0..count {
+            tri_up.push(map_wld_texture_to_biome(
+                map.blocks.tex_up[i] & 0x3F,
+                map.landscape,
+            ));
+            tri_down.push(map_wld_texture_to_biome(
+                map.blocks.tex_down[i] & 0x3F,
+                map.landscape,
+            ));
+        }
+
+        let mut tree_age = vec![0u8; count];
+        for i in 0..count {
+            let obj_t = map.blocks.object_type[i];
+            if (0xC4..=0xC6).contains(&obj_t) {
+                tree_age[i] = ((map.blocks.object_index[i] & 3) + 1).min(4);
+            }
+        }
+
+        let mut flags = vec![false; count];
+        let nations = [
+            Nation::Romans,
+            Nation::Vikings,
+            Nation::Nubians,
+            Nation::Asians,
+        ];
+        let mut hq_nodes = Vec::new();
+        for start in map.valid_hq_starts() {
+            let hq = HexNode::new(start.x, start.y);
+            let nation = nations[(start.player as usize) % nations.len()];
+            hq_nodes.push((start.player, nation, hq));
+            let flag = step_toroidal(hq, HexDir::SouthEast, w, h);
+            flags[flag.index(w)] = true;
+            tree_age[hq.index(w)] = 0;
+            tree_age[flag.index(w)] = 0;
+        }
+
+        let mut critters = Vec::new();
+        for (idx, anim) in map.extra_animals.iter().take(64).enumerate() {
+            if anim.x < w && anim.y < h {
+                let node = HexNode::new(anim.x, anim.y);
+                let dir = HexDir::ALL[(rng.next_u32() % 6) as usize];
+                let target = step_toroidal(node, dir, w, h);
+                critters.push(Critter {
+                    id: (idx + 1) as u32,
+                    node,
+                    target,
+                    dir,
+                    progress_permille: 0,
+                    species: anim.species,
+                });
+            }
+        }
+
+        Self {
+            tick: 0,
+            width: w,
+            height: h,
+            rng,
+            heights,
+            tri_up,
+            tri_down,
+            tree_age,
+            flags,
+            hq_nodes,
+            critters,
+        }
+    }
+
     pub fn apply_command(&mut self, cmd: SimCommand) {
         match cmd {
             SimCommand::PlaceFlag { node, .. } => {
@@ -299,6 +379,30 @@ impl SimWorld {
             h.write_u8(c.species);
         }
         h.finish()
+    }
+}
+
+fn map_wld_texture_to_biome(tex_id: u8, landscape: LandscapeType) -> BiomeKind {
+    match tex_id {
+        0x00 => BiomeKind::Steppe, // Savannah / Steppe
+        0x01 | 0x0B..=0x0D => BiomeKind::MountainRock,
+        0x02 => {
+            if landscape == LandscapeType::Wasteland {
+                BiomeKind::Lava
+            } else {
+                BiomeKind::SnowPeak
+            }
+        }
+        0x03 => BiomeKind::Swamp,
+        0x04 | 0x07 => BiomeKind::SandBeach,
+        0x05 => BiomeKind::ShallowWater,
+        0x06 | 0x13 => BiomeKind::DeepWater,
+        0x08..=0x0A => BiomeKind::Meadow,
+        0x0E => BiomeKind::Steppe,
+        0x0F => BiomeKind::FlowerMeadow,
+        0x10..=0x11 => BiomeKind::Lava,
+        0x12 => BiomeKind::MountainMeadow,
+        _ => BiomeKind::Meadow,
     }
 }
 

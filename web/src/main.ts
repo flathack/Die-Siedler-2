@@ -1,21 +1,36 @@
+import { LocalAssetManifest, LocalGoldAssetStore } from "./asset-store";
 import initWasm, {
   WasmGameEngine,
+  wasm_build_clean_wld_sample,
   wasm_golden_10k_hash_hex,
+  wasm_inspect_asset_bytes,
   wasm_run_10k_determinism_benchmark_hex,
 } from "./wasm-pkg/s2_wasm.js";
 import { CanvasSampleStats, WebGl2Renderer } from "./webgl";
 
+export type GraphicsMode = "hd" | "original-xbrz";
+
 export interface S2DebugApi {
   ready: boolean;
   rendererBackend: () => string;
+  graphicsMode: () => GraphicsMode;
+  toggleGraphicsMode: () => GraphicsMode;
   run10kBenchmark: () => string;
   golden10kHash: () => string;
   stateHash: () => string;
   tickCount: () => number;
+  mapTitle: () => string;
+  mapSize: () => { width: number; height: number };
   stepTicks: (count: number) => void;
   placeFlag: (x: number, y: number) => void;
   flagCount: () => number;
   sampleCanvasStats: () => CanvasSampleStats;
+  buildSampleWld: (title: string, width: number, height: number) => Uint8Array;
+  importLocalAssets: (
+    entries: Array<{ path: string; bytes: Uint8Array }>
+  ) => Promise<LocalAssetManifest>;
+  loadImportedMap: (path: string) => Promise<string>;
+  getAssetManifest: () => Promise<LocalAssetManifest>;
 }
 
 declare global {
@@ -33,7 +48,12 @@ async function bootstrap(): Promise<void> {
   }
 
   const renderer = new WebGl2Renderer(canvas);
-  const engine = new WasmGameEngine(64, 64, 0x4c45_5232, 0x5345_5454);
+  let engine = new WasmGameEngine(64, 64, 0x4c45_5232, 0x5345_5454);
+  const assetStore = new LocalGoldAssetStore((name, bytes) =>
+    wasm_inspect_asset_bytes(name, bytes)
+  );
+
+  let gfxMode: GraphicsMode = "hd";
 
   const syncViewport = () => {
     const { width, height } = renderer.resizeToDisplaySize();
@@ -44,10 +64,95 @@ async function bootstrap(): Promise<void> {
 
   renderer.uploadTerrain(engine.terrain_vertices());
 
+  const hudMapTitle = document.getElementById("hud-map-title")!;
+  const hudMapSelect = document.getElementById("hud-map-select") as HTMLSelectElement;
+  const btnGfxMode = document.getElementById("btn-gfx-mode") as HTMLButtonElement;
+  const folderInput = document.getElementById("gold-folder-input") as HTMLInputElement;
+  const hudAssets = document.getElementById("hud-assets")!;
   const hudTick = document.getElementById("hud-tick")!;
   const hudFlags = document.getElementById("hud-flags")!;
   const hudCursor = document.getElementById("hud-cursor")!;
   const hudHash = document.getElementById("hud-hash")!;
+
+  const syncHudText = () => {
+    hudMapTitle.textContent = engine.map_title();
+    hudTick.textContent = `Tick: ${engine.tick_count()}`;
+    hudFlags.textContent = `Fahnen: ${engine.flag_count()}`;
+    hudHash.textContent = `Hash: ${engine.state_hash_hex()}`;
+  };
+
+  const refreshManifestUi = async (): Promise<LocalAssetManifest> => {
+    const manifest = await assetStore.getManifest();
+    while (hudMapSelect.options.length > 1) {
+      hudMapSelect.remove(1);
+    }
+    for (const m of manifest.maps) {
+      const opt = document.createElement("option");
+      opt.value = m.path;
+      opt.textContent = `${m.title} (${m.path.split("/").pop()})`;
+      hudMapSelect.appendChild(opt);
+    }
+    if (manifest.totalFiles > 0) {
+      hudAssets.textContent = `Lokal: ${manifest.maps.length} Karten / ${manifest.totalFiles} Dateien`;
+    } else {
+      hudAssets.textContent = "Assets: Standalone";
+    }
+    return manifest;
+  };
+
+  await refreshManifestUi();
+
+  const loadMapFromStore = async (path: string): Promise<string> => {
+    if (path === "__standalone__") {
+      engine = new WasmGameEngine(64, 64, 0x4c45_5232, 0x5345_5454);
+      syncViewport();
+      renderer.uploadTerrain(engine.terrain_vertices());
+      syncHudText();
+      return engine.map_title();
+    }
+    const bytes = await assetStore.loadAssetBytes(path);
+    if (!bytes) {
+      throw new Error(`Karte nicht in IndexedDB gefunden: ${path}`);
+    }
+    const title = engine.load_wld_bytes(bytes, 0x1510_1996);
+    renderer.uploadTerrain(engine.terrain_vertices());
+    hudMapSelect.value = path;
+    syncHudText();
+    return title;
+  };
+
+  hudMapSelect.addEventListener("change", () => {
+    void loadMapFromStore(hudMapSelect.value);
+  });
+
+  btnGfxMode.addEventListener("click", () => {
+    gfxMode = gfxMode === "hd" ? "original-xbrz" : "hd";
+    btnGfxMode.textContent =
+      gfxMode === "hd" ? "Grafik: HD Remaster" : "Grafik: Original 1.51 (xBRZ)";
+  });
+
+  folderInput.addEventListener("change", async () => {
+    if (folderInput.files && folderInput.files.length > 0) {
+      const manifest = await assetStore.importFileList(folderInput.files);
+      await refreshManifestUi();
+      if (manifest.maps.length > 0) {
+        await loadMapFromStore(manifest.maps[0].path);
+      }
+    }
+  });
+
+  // Drag & Drop local files / folders onto the browser window (0 Bytes Upload!)
+  window.addEventListener("dragover", (ev) => ev.preventDefault());
+  window.addEventListener("drop", async (ev) => {
+    ev.preventDefault();
+    if (ev.dataTransfer?.files && ev.dataTransfer.files.length > 0) {
+      const manifest = await assetStore.importFileList(ev.dataTransfer.files);
+      await refreshManifestUi();
+      if (manifest.maps.length > 0) {
+        await loadMapFromStore(manifest.maps[0].path);
+      }
+    }
+  });
 
   // Mouse pan, cursor-anchored zoom, and 3D node picking
   let isPanning = false;
@@ -103,33 +208,48 @@ async function bootstrap(): Promise<void> {
     renderer.renderFrame(cam[0], cam[1], cam[2], cam[3], cam[4], entities, timeSec);
   };
 
-  // Render initial frame immediately before publishing ready hook
   renderNow(0, 0);
-  hudHash.textContent = `Hash: ${engine.state_hash_hex()}`;
-  hudFlags.textContent = `Fahnen: ${engine.flag_count()}`;
+  syncHudText();
 
   window.__S2_DEBUG__ = {
     ready: true,
     rendererBackend: () => renderer.backendName(),
+    graphicsMode: () => gfxMode,
+    toggleGraphicsMode: () => {
+      btnGfxMode.click();
+      return gfxMode;
+    },
     run10kBenchmark: () => wasm_run_10k_determinism_benchmark_hex(),
     golden10kHash: () => wasm_golden_10k_hash_hex(),
     stateHash: () => engine.state_hash_hex(),
     tickCount: () => engine.tick_count(),
+    mapTitle: () => engine.map_title(),
+    mapSize: () => ({ width: engine.map_width(), height: engine.map_height() }),
     stepTicks: (count: number) => {
       engine.step_ticks(count);
       renderNow(0, performance.now() * 0.001);
-      hudTick.textContent = `Tick: ${engine.tick_count()}`;
-      hudFlags.textContent = `Fahnen: ${engine.flag_count()}`;
-      hudHash.textContent = `Hash: ${engine.state_hash_hex()}`;
+      syncHudText();
     },
     placeFlag: (x: number, y: number) => {
       engine.place_flag(0, x, y);
       renderNow(0, performance.now() * 0.001);
-      hudFlags.textContent = `Fahnen: ${engine.flag_count()}`;
-      hudHash.textContent = `Hash: ${engine.state_hash_hex()}`;
+      syncHudText();
     },
     flagCount: () => engine.flag_count(),
     sampleCanvasStats: () => renderer.sampleCanvasStats(),
+    buildSampleWld: (title: string, width: number, height: number) =>
+      wasm_build_clean_wld_sample(title, width, height),
+    importLocalAssets: async (entries) => {
+      const m = await assetStore.importFiles(entries);
+      await refreshManifestUi();
+      return m;
+    },
+    loadImportedMap: async (path: string) => {
+      const title = await loadMapFromStore(path);
+      renderNow(0, performance.now() * 0.001);
+      return title;
+    },
+    getAssetManifest: () => assetStore.getManifest(),
   };
 
   const frame = (now: number) => {
@@ -148,9 +268,7 @@ async function bootstrap(): Promise<void> {
     renderNow(alpha, now * 0.001);
 
     if (stepped) {
-      hudTick.textContent = `Tick: ${engine.tick_count()}`;
-      hudFlags.textContent = `Fahnen: ${engine.flag_count()}`;
-      hudHash.textContent = `Hash: ${engine.state_hash_hex()}`;
+      syncHudText();
     }
 
     requestAnimationFrame(frame);

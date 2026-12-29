@@ -10,9 +10,24 @@
     <div id="app-root">
       <canvas id="game-canvas"></canvas>
       <header id="top-hud" class="s2-stone-bar">
-        <div class="hud-brand">DIE SIEDLER II · HD REMAKE</div>
+        <div class="hud-left">
+          <span class="hud-brand">DIE SIEDLER II · HD</span>
+          <span id="hud-map-title" class="hud-badge" data-testid="hud-map-title">Standalone HD Insel</span>
+        </div>
+        <div class="hud-controls">
+          <select id="hud-map-select" class="s2-select" data-testid="hud-map-select" title="Karte wählen">
+            <option value="__standalone__">Standalone HD Insel (64×64)</option>
+          </select>
+          <button id="btn-gfx-mode" class="s2-btn" data-testid="btn-gfx-mode" type="button">
+            Grafik: HD Remaster
+          </button>
+          <label class="s2-btn" for="gold-folder-input" data-testid="btn-import-gold" title="Original Gold 1.51 Ordner rein lokal im Browser importieren (IndexedDB, 0 Bytes Upload)">
+            Gold 1.51 lokal importieren
+          </label>
+          <input id="gold-folder-input" type="file" webkitdirectory multiple hidden />
+        </div>
         <div class="hud-stats">
-          <span id="hud-mode" data-testid="hud-mode">Standalone HD</span>
+          <span id="hud-assets" data-testid="hud-assets">Assets: Standalone</span>
           <span id="hud-tick" data-testid="hud-tick">Tick: 0</span>
           <span id="hud-flags" data-testid="hud-flags">Fahnen: 2</span>
           <span id="hud-cursor" data-testid="hud-cursor">Knoten: (0, 0) · Höhe 0</span>

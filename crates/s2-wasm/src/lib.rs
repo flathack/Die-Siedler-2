@@ -1,7 +1,11 @@
 //! `wasm-bindgen` browser bridge for Die Siedler II HD Remake.
 
-use js_sys::{Float32Array, Uint16Array};
+use js_sys::{Float32Array, Uint16Array, Uint8Array};
 use s2_ai::AiController;
+use s2_formats::{
+    BobFile, DetectedFormat, GerFile, GouraudTable, IffImage, LstArchive, RtxMission, WldMap,
+    XmidiSong,
+};
 use s2_render::{
     build_entity_instances, build_terrain_mesh, node_world_pos, pick_nearest_node, Camera2D,
 };
@@ -9,7 +13,18 @@ use s2_sim::{
     run_10k_determinism_benchmark, HexNode, SimCommand, SimWorld, GOLDEN_10K_STATE_HASH,
     SIM_TICK_MS,
 };
+use serde::Serialize;
 use wasm_bindgen::prelude::*;
+
+#[derive(Serialize)]
+struct AssetInspectReport {
+    format: String,
+    summary: String,
+    title: Option<String>,
+    width: Option<u16>,
+    height: Option<u16>,
+    items: Option<usize>,
+}
 
 #[wasm_bindgen]
 pub struct WasmGameEngine {
@@ -18,6 +33,7 @@ pub struct WasmGameEngine {
     camera: Camera2D,
     terrain_dirty: bool,
     cached_terrain: Vec<f32>,
+    map_title: String,
 }
 
 #[wasm_bindgen]
@@ -40,7 +56,39 @@ impl WasmGameEngine {
             camera,
             terrain_dirty: false,
             cached_terrain,
+            map_title: "Standalone HD Insel".to_string(),
         }
+    }
+
+    /// Load a binary `.WLD` / `.SWD` map directly in the browser (0 bytes uploaded) and reset simulation.
+    pub fn load_wld_bytes(&mut self, wld_bytes: &[u8], seed_lo: u32) -> Result<String, JsValue> {
+        let map = WldMap::parse(wld_bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let title = if map.title.is_empty() {
+            "Unbenannte WLD-Karte".to_string()
+        } else {
+            map.title.clone()
+        };
+        self.world = SimWorld::from_wld_map(&map, seed_lo as u64);
+        if let Some(&(_, _, hq)) = self.world.hq_nodes.first() {
+            let (hx, hy) =
+                node_world_pos(hq.x, hq.y, self.world.heights[hq.index(self.world.width)]);
+            self.camera.center_x = hx;
+            self.camera.center_y = hy;
+        } else {
+            let mid_x = self.world.width / 2;
+            let mid_y = self.world.height / 2;
+            let (mx, my) = node_world_pos(mid_x, mid_y, 5);
+            self.camera.center_x = mx;
+            self.camera.center_y = my;
+        }
+        self.cached_terrain = build_terrain_mesh(&self.world);
+        self.terrain_dirty = false;
+        self.map_title = title.clone();
+        Ok(title)
+    }
+
+    pub fn map_title(&self) -> String {
+        self.map_title.clone()
     }
 
     pub fn sim_tick_ms(&self) -> u32 {
@@ -134,6 +182,203 @@ impl WasmGameEngine {
     pub fn flag_count(&self) -> u32 {
         self.world.flags.iter().filter(|&&f| f).count() as u32
     }
+}
+
+/// Inspect any local Settlers II binary file in-memory inside WASM and return JSON metadata.
+#[wasm_bindgen]
+pub fn wasm_inspect_asset_bytes(file_name: &str, bytes: &[u8]) -> Result<String, JsValue> {
+    let upper = file_name.to_ascii_uppercase();
+    let report = match DetectedFormat::detect(bytes) {
+        DetectedFormat::WldMap => {
+            let map = WldMap::parse(bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+            let hq_count = map.valid_hq_starts().len();
+            AssetInspectReport {
+                format: "WLD".to_string(),
+                summary: format!(
+                    "{} ({}x{}, {:?}, {} HQs)",
+                    map.title, map.width, map.height, map.landscape, hq_count
+                ),
+                title: Some(map.title),
+                width: Some(map.width),
+                height: Some(map.height),
+                items: Some(hq_count),
+            }
+        }
+        DetectedFormat::LstArchive => {
+            let lst = LstArchive::parse(bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+            AssetInspectReport {
+                format: "LST".to_string(),
+                summary: format!("{} Einträge aktiv", lst.used_count()),
+                title: None,
+                width: None,
+                height: None,
+                items: Some(lst.used_count()),
+            }
+        }
+        DetectedFormat::BobSpriteSet => {
+            let bob = BobFile::parse(bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+            AssetInspectReport {
+                format: "BOB".to_string(),
+                summary: format!(
+                    "96 Körper, {} Overlays, {} Gruppen",
+                    bob.overlay_headers.len(),
+                    bob.group_count()
+                ),
+                title: None,
+                width: Some(32),
+                height: None,
+                items: Some(bob.links.len()),
+            }
+        }
+        DetectedFormat::IffPbm => {
+            let img = IffImage::parse(bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+            AssetInspectReport {
+                format: "LBM/BBM".to_string(),
+                summary: format!(
+                    "{}x{} ({} Bitplanes)",
+                    img.width, img.height, img.num_planes
+                ),
+                title: None,
+                width: Some(img.width),
+                height: Some(img.height),
+                items: Some(img.palette.cycle_ranges.len()),
+            }
+        }
+        DetectedFormat::IffXmidi => {
+            let song = XmidiSong::parse(bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+            let notes: usize = song.tracks.iter().map(|t| t.notes.len()).sum();
+            AssetInspectReport {
+                format: "XMIDI".to_string(),
+                summary: format!("{} Spuren, {} Noten", song.tracks.len(), notes),
+                title: None,
+                width: None,
+                height: None,
+                items: Some(notes),
+            }
+        }
+        DetectedFormat::GerBinaryStrings => {
+            let ger = GerFile::parse(bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+            AssetInspectReport {
+                format: "GER".to_string(),
+                summary: format!("{} Texte", ger.string_count()),
+                title: None,
+                width: None,
+                height: None,
+                items: Some(ger.string_count()),
+            }
+        }
+        DetectedFormat::GouraudTable => {
+            let _ = GouraudTable::parse(bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+            AssetInspectReport {
+                format: "GOURAUD".to_string(),
+                summary: "256x256 Schattierungstabelle".to_string(),
+                title: None,
+                width: Some(256),
+                height: Some(256),
+                items: Some(65_536),
+            }
+        }
+        DetectedFormat::PlainTextOrRtx | DetectedFormat::Unknown => {
+            if upper.ends_with(".RTX") {
+                let rtx = RtxMission::parse(bytes);
+                AssetInspectReport {
+                    format: "RTX".to_string(),
+                    summary: format!(
+                        "Karte {:?}, {} Befehle",
+                        rtx.map_id,
+                        rtx.raw_directives.len()
+                    ),
+                    title: rtx.title_comment,
+                    width: None,
+                    height: None,
+                    items: Some(rtx.raw_directives.len()),
+                }
+            } else if upper.ends_with(".GER") {
+                let ger = GerFile::parse(bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+                AssetInspectReport {
+                    format: "GER_TEXT".to_string(),
+                    summary: format!("{} Zeilen", ger.string_count()),
+                    title: None,
+                    width: None,
+                    height: None,
+                    items: Some(ger.string_count()),
+                }
+            } else {
+                AssetInspectReport {
+                    format: "RAW".to_string(),
+                    summary: format!("{} Bytes", bytes.len()),
+                    title: None,
+                    width: None,
+                    height: None,
+                    items: None,
+                }
+            }
+        }
+    };
+
+    serde_json::to_string(&report).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Generate a valid clean-room `.WLD` binary buffer in WASM (used by Map Editor export & local import E2E tests).
+#[wasm_bindgen]
+pub fn wasm_build_clean_wld_sample(title: &str, width: u16, height: u16) -> Uint8Array {
+    let w = width.clamp(16, 256);
+    let h = height.clamp(16, 256);
+    let n = (w as usize) * (h as usize);
+    let mut heights = vec![0u8; n];
+    let mut tex_up = vec![0x05u8; n];
+    let mut tex_down = vec![0x05u8; n];
+
+    for y in 3..(h - 3) {
+        for x in 3..(w - 3) {
+            let idx = (y as usize) * (w as usize) + (x as usize);
+            heights[idx] = 8 + (((x + y) % 5) as u8);
+            tex_up[idx] = 0x08;
+            tex_down[idx] = 0x09;
+        }
+    }
+
+    let mut hq_x = [0xFFFF; 7];
+    let mut hq_y = [0xFFFF; 7];
+    hq_x[0] = w / 3;
+    hq_y[0] = h / 2;
+    hq_x[1] = (w * 2) / 3;
+    hq_y[1] = h / 2;
+
+    let wld = WldMap {
+        title: title.to_string(),
+        author: "S2-HD-Editor".to_string(),
+        width: w,
+        height: h,
+        landscape: s2_formats::LandscapeType::Greenland,
+        player_count: 2,
+        hq_x,
+        hq_y,
+        invalid_flag: 0,
+        player_faces: [0, 2, 0, 0, 0, 0, 0],
+        areas: vec![s2_formats::WldArea::default(); 250],
+        blocks: s2_formats::WldBlocks {
+            heights,
+            tex_up,
+            tex_down,
+            roads: vec![0; n],
+            object_index: vec![1; n],
+            object_type: vec![0; n],
+            animals_layer: vec![0; n],
+            unknown7: vec![0; n],
+            build_sites: vec![4; n],
+            unknown9: vec![7; n],
+            unknown10: vec![0; n],
+            resources: vec![0x21; n],
+            gouraud: vec![64; n],
+            passability_areas: vec![1; n],
+        },
+        extra_animals: Vec::new(),
+        had_shifted_header: false,
+    };
+
+    let bytes = wld.to_wld_bytes();
+    Uint8Array::from(bytes.as_slice())
 }
 
 /// Runs the exact 10,000-tick determinism benchmark inside WebAssembly and returns the 16-char hex hash.
