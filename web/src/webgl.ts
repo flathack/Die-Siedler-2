@@ -301,8 +301,11 @@ void main() {
     sizePx = vec2(20.0, 28.0) * i_scale;
   } else if (i_kind > 8.5 && i_kind < 9.5) {
     sizePx = vec2(24.0, 22.0) * i_scale;
-  } else if (i_kind > 9.5) {
+  } else if (i_kind > 9.5 && i_kind < 10.5) {
     sizePx = vec2(32.0, 20.0) * i_scale;
+  } else if (i_kind > 10.5 && i_kind < 11.5) {
+    // Economy building sprite (variant = building kind, dir = nation)
+    sizePx = vec2(78.0, 88.0) * i_scale;
   }
 
   float anchorShift = (i_kind > 5.5 && i_kind < 7.5) ? -0.15 : -0.85;
@@ -505,6 +508,172 @@ void main() {
     }
     if (body < 0.75 || neck < 0.55 || ears) {
       outColor = vec4(vec3(0.56, 0.53, 0.50) * (0.95 - p.y * 0.18), 1.0);
+      return;
+    }
+    discard;
+  }
+
+  if (v_kind > 10.5 && v_kind < 11.5) {
+    // Kind 7: Procedural isometric nation architecture for all 32 building types.
+    // v_dir selects the nation palette (0 Roman, 1 Viking, 2 Nubian, 3 Asian);
+    // v_variant selects the building kind silhouette category.
+    vec3 wall;
+    vec3 roof;
+    vec3 trim;
+    if (v_dir < 0.5) {
+      wall = vec3(0.81, 0.77, 0.67);
+      roof = vec3(0.69, 0.23, 0.15);
+      trim = vec3(0.89, 0.74, 0.32);
+    } else if (v_dir < 1.5) {
+      wall = vec3(0.49, 0.42, 0.32);
+      roof = vec3(0.26, 0.36, 0.47);
+      trim = vec3(0.77, 0.66, 0.46);
+    } else if (v_dir < 2.5) {
+      wall = vec3(0.83, 0.69, 0.46);
+      roof = vec3(0.62, 0.38, 0.21);
+      trim = vec3(0.37, 0.61, 0.59);
+    } else {
+      wall = vec3(0.74, 0.67, 0.54);
+      roof = vec3(0.22, 0.40, 0.31);
+      trim = vec3(0.84, 0.62, 0.25);
+    }
+
+    float sideShade = p.x < 0.0 ? 1.08 : 0.82;
+    // Shared shadow/base plinth
+    if (p.y > 0.78 && abs(p.x) < 0.78) {
+      outColor = vec4(0.12, 0.14, 0.10, 0.55);
+      return;
+    }
+
+    // Tower / military buildings (Barracks=27, Guardhouse=28, Watchtower=29,
+    // Fortress=30, ScoutTower=31) and Headquarters/Warehouse/Harbor (0..2).
+    bool isTower = v_variant > 26.5 && v_variant < 31.5;
+    bool isStorage = v_variant < 2.5;
+    bool isMine = v_variant > 16.5 && v_variant < 20.5;
+    bool isFarm = v_variant > 8.5 && v_variant < 9.5 || v_variant > 11.5 && v_variant < 13.5 || v_variant > 15.5 && v_variant < 17.5;
+
+    if (isMine) {
+      // Timber-framed mine portal with glowing ore hint.
+      bool portal = abs(p.x) < 0.62 && p.y > -0.25 && p.y < 0.78;
+      if (portal) {
+        if (abs(p.x) < 0.40 && p.y > 0.05) {
+          outColor = vec4(0.08, 0.07, 0.06, 1.0);
+          // ore vein color per mine type
+          float vein = smoothstep(0.35, 0.0, abs(p.x) - 0.16 * (p.y - 0.35));
+          vec3 ore = v_variant < 17.5 ? vec3(0.10, 0.10, 0.11)
+                   : v_variant < 18.5 ? vec3(0.62, 0.34, 0.18)
+                   : v_variant < 19.5 ? vec3(0.95, 0.78, 0.22)
+                   : vec3(0.82, 0.82, 0.78);
+          if (vein > 0.4 && fract(p.y * 21.0 + p.x * 9.0) > 0.55) {
+            outColor = vec4(ore, 1.0);
+          }
+          return;
+        }
+        vec3 timber = vec3(0.42, 0.28, 0.15) * sideShade;
+        outColor = vec4(timber, 1.0);
+        return;
+      }
+      float roofY = -0.58;
+      if (p.y > roofY && p.y < -0.15 && abs(p.x) < 0.68 * ((p.y - roofY) / 0.43 + 0.1)) {
+        outColor = vec4(roof * 0.9 * sideShade, 1.0);
+        return;
+      }
+      discard;
+    }
+
+    if (isTower) {
+      float width = v_variant > 29.5 ? 0.66 : (v_variant > 28.5 ? 0.54 : (v_variant > 27.5 ? 0.44 : 0.58));
+      float top = v_variant > 30.5 ? -0.58 : -0.30;
+      bool body = abs(p.x) < width && p.y > top && p.y < 0.78;
+      if (body) {
+        float courses = step(0.16, fract(p.y * 10.0)) * 0.06;
+        vec3 stone = wall * sideShade + courses;
+        if (v_variant > 30.5) {
+          // Scout tower open timber lookout platform
+          stone = mix(vec3(0.42, 0.30, 0.17), stone, 0.35);
+          if (p.y > -0.10 && p.y < 0.18) stone = trim * 0.9;
+        }
+        if (abs(p.x) < width * 0.22 && p.y > 0.42) {
+          stone = vec3(0.20, 0.14, 0.09);
+        }
+        outColor = vec4(stone, 1.0);
+        return;
+      }
+      // Crenellated top / pointed tower roof
+      if (v_variant > 30.5) {
+        if (p.y > top - 0.22 && p.y <= top && abs(p.x) < width * 1.35) {
+          outColor = vec4(roof * sideShade, 1.0);
+          return;
+        }
+      } else {
+        bool battle = p.y > top - 0.20 && p.y <= top && abs(p.x) < width + 0.12;
+        bool merlon = p.y > top - 0.20 && p.y <= top - 0.02 && abs(fract(p.x * 7.0) - 0.5) < 0.24;
+        if (battle && (merlon || p.y < top - 0.10)) {
+          outColor = vec4(wall * 0.92 * sideShade, 1.0);
+          return;
+        }
+        if (p.y > top - 0.50 && p.y <= top - 0.18 && abs(p.x) < width * 1.05) {
+          outColor = vec4(roof * sideShade, 1.0);
+          return;
+        }
+      }
+      discard;
+    }
+
+    if (isStorage) {
+      // Keep / warehouse with timbered gate and nation roof.
+      bool body = abs(p.x) < 0.76 && p.y > -0.05 && p.y < 0.80;
+      if (body) {
+        float courses = step(0.15, fract(p.y * 9.0)) * 0.07;
+        vec3 stone = wall * sideShade + courses;
+        if (abs(p.x) < 0.20 && p.y > 0.30) stone = vec3(0.26, 0.17, 0.10);
+        if (v_variant > 1.5 && p.y > 0.55) stone = mix(stone, vec3(0.18, 0.42, 0.62), 0.5);
+        outColor = vec4(stone, 1.0);
+        return;
+      }
+      float roofHalfW = 0.84 * ((p.y + 0.82) / 0.77);
+      if (p.y >= -0.82 && p.y <= -0.02 && abs(p.x) <= roofHalfW) {
+        float shingle = 0.92 + 0.10 * sin(p.y * 36.0 + p.x * 11.0);
+        outColor = vec4(roof * shingle * sideShade, 1.0);
+        return;
+      }
+      if (abs(p.x) < 0.06 && p.y > -1.02 && p.y <= -0.72) {
+        outColor = vec4(trim, 1.0);
+        return;
+      }
+      discard;
+    }
+
+    // Farm / barn or regular production house.
+    float wallW = isFarm ? 0.74 : 0.64;
+    float wallTop = isFarm ? -0.08 : -0.02;
+    if (abs(p.x) < wallW && p.y > wallTop && p.y < 0.78) {
+      float timber = step(0.82, fract(p.y * 7.0)) * 0.12;
+      vec3 body = wall * sideShade * (1.0 - timber * 0.35);
+      if (abs(p.x) < 0.16 && p.y > 0.36) body = vec3(0.24, 0.16, 0.09);
+      // Window glints
+      if (p.y > 0.10 && p.y < 0.30 && abs(abs(p.x) - 0.36) < 0.10) {
+        body = vec3(0.98, 0.86, 0.48);
+      }
+      outColor = vec4(body, 1.0);
+      return;
+    }
+    float roofTop = isFarm ? -0.76 : -0.66;
+    float roofHalfW2 = (wallW + 0.06) * ((p.y - roofTop) / (wallTop - roofTop + 0.05));
+    if (p.y >= roofTop && p.y <= wallTop + 0.04 && abs(p.x) <= roofHalfW2) {
+      float shingle = 0.92 + 0.10 * sin(p.y * 34.0 + p.x * 13.0);
+      vec3 roofCol = roof * shingle * sideShade;
+      if (v_dir > 2.5) {
+        // Asian curved pagoda eaves
+        float curve = 0.10 * sin((p.y - roofTop) * 9.0);
+        roofCol *= 0.92 + 0.12 * cos(p.x * 10.0 + curve);
+      }
+      outColor = vec4(roofCol, 1.0);
+      return;
+    }
+    // Chimney
+    if (abs(p.x - wallW * 0.55) < 0.09 && p.y > roofTop - 0.10 && p.y < roofTop + 0.22) {
+      outColor = vec4(mix(wall, roof, 0.35), 1.0);
       return;
     }
     discard;

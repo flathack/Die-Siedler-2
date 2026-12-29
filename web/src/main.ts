@@ -32,6 +32,32 @@ export interface SiteSummary {
   harbor: number;
 }
 
+export interface NationEconomySummary {
+  player: number;
+  nation: string;
+  style: string;
+  buildings: number;
+  completed_buildings: number;
+  buildings_by_kind: Record<string, number>;
+  soldiers: number;
+  soldiers_recruited: number;
+  produced: Record<string, number>;
+  tools_produced: Record<string, number>;
+  storage_wares: Record<string, number>;
+  storage_professions: Record<string, number>;
+}
+
+export interface EconomySummary {
+  active: boolean;
+  buildings: number;
+  completed_buildings: number;
+  jobs: number;
+  rejected_deliveries: number;
+  jobs_created: number;
+  deliveries_completed: number;
+  nations: NationEconomySummary[];
+}
+
 export interface S2DebugApi {
   ready: boolean;
   rendererBackend: () => string;
@@ -62,6 +88,22 @@ export interface S2DebugApi {
   roadCount: () => number;
   donkeyRoadCount: () => number;
   deliveredWareCount: () => number;
+  startEconomyDemo: () => number;
+  economySummary: () => EconomySummary;
+  placeBuilding: (player: number, kind: number, x: number, y: number) => void;
+  setToolOrder: (player: number, tool: number, desired: number) => boolean;
+  setStorageLock: (
+    buildingId: number,
+    profession: boolean,
+    index: number,
+    locked: boolean
+  ) => boolean;
+  setStorageRelease: (
+    buildingId: number,
+    profession: boolean,
+    index: number,
+    release: boolean
+  ) => boolean;
   sampleCanvasStats: () => CanvasSampleStats;
   buildSampleWld: (title: string, width: number, height: number) => Uint8Array;
   importLocalAssets: (
@@ -114,6 +156,7 @@ async function bootstrap(): Promise<void> {
   const hudRoads = document.getElementById("hud-roads")!;
   const hudCursor = document.getElementById("hud-cursor")!;
   const hudHash = document.getElementById("hud-hash")!;
+  const hudEconomy = document.getElementById("hud-economy")!;
 
   const syncHudText = () => {
     hudMapTitle.textContent = engine.map_title();
@@ -125,6 +168,12 @@ async function bootstrap(): Promise<void> {
         ? `Straßen: ${engine.road_count()} (Esel: ${donkeyCnt})`
         : `Straßen: ${engine.road_count()}`;
     hudHash.textContent = `Hash: ${engine.state_hash_hex()}`;
+    const totalBuildings = engine.economy_building_count();
+    if (totalBuildings > 0) {
+      hudEconomy.textContent = `Wirtschaft: ${engine.economy_completed_building_count()}/${totalBuildings} Gebäude · ${engine.economy_delivery_count()} Lieferungen`;
+    } else {
+      hudEconomy.textContent = "Wirtschaft: Aus";
+    }
   };
 
   const setBuildingSitesVisible = (visible: boolean) => {
@@ -417,6 +466,32 @@ async function bootstrap(): Promise<void> {
     roadCount: () => engine.road_count(),
     donkeyRoadCount: () => engine.donkey_road_count(),
     deliveredWareCount: () => engine.delivered_ware_count(),
+    startEconomyDemo: () => {
+      const count = engine.start_economy_demo();
+      renderNow(0, performance.now() * 0.001);
+      syncHudText();
+      return count;
+    },
+    economySummary: () => JSON.parse(engine.economy_summary_json()) as EconomySummary,
+    placeBuilding: (player: number, kind: number, x: number, y: number) => {
+      engine.place_building(player, kind, x, y);
+      renderNow(0, performance.now() * 0.001);
+      syncHudText();
+    },
+    setToolOrder: (player: number, tool: number, desired: number) =>
+      engine.set_tool_order(player, tool, desired),
+    setStorageLock: (
+      buildingId: number,
+      profession: boolean,
+      index: number,
+      locked: boolean
+    ) => engine.set_storage_lock(buildingId, profession, index, locked),
+    setStorageRelease: (
+      buildingId: number,
+      profession: boolean,
+      index: number,
+      release: boolean
+    ) => engine.set_storage_release(buildingId, profession, index, release),
     sampleCanvasStats: () => renderer.sampleCanvasStats(),
     buildSampleWld: (title: string, width: number, height: number) =>
       wasm_build_clean_wld_sample(title, width, height),

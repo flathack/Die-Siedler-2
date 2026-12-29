@@ -1,13 +1,22 @@
 //! Deterministic Settlers II simulation engine (`s2-sim`).
 
+pub mod building;
+pub mod economy;
 pub mod hash;
 pub mod hex;
 pub mod logistics;
+pub mod nation;
 pub mod rng;
 pub mod sites;
+pub mod ware;
 pub mod wares;
 pub mod world;
 
+pub use building::{
+    BUILDING_KIND_COUNT, BuildCost, BuildingCategory, BuildingKind, MineFoodPreference,
+    PlacementClass, RecipeDef, ShipyardMode,
+};
+pub use economy::{Cargo, DEFAULT_TOOL_PRIORITY, Economy, PlayerEconomy, Storage, TransportJob};
 pub use hash::CanonicalHasher;
 pub use hex::{HexDir, HexNode, step_clamped, step_toroidal};
 pub use logistics::{
@@ -16,11 +25,13 @@ pub use logistics::{
     build_road_auto, build_road_steps, compute_next_hop_road, demolish_flag, demolish_road,
     place_flag_entity, road_edge_slopes, spawn_ware_at_flag, step_logistics_tick,
 };
+pub use nation::NationPalette;
 pub use rng::DeterministicRng;
 pub use sites::{
     BuildingSite, TerrainSiteClass, can_host_flag, evaluate_site, incident_triangles,
     recompute_all_sites,
 };
+pub use ware::{PROFESSION_COUNT, Profession, StorageItem, TOOL_COUNT, Tool, WARE_COUNT, Ware};
 pub use wares::{TransportPriorityConfig, WarePriorityGroup, WareType};
 pub use world::{
     BiomeKind, Critter, GOLDEN_10K_STATE_HASH, Nation, SIM_TICK_HZ, SIM_TICK_MS, SimCommand,

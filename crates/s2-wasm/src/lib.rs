@@ -11,11 +11,13 @@ use s2_render::{
     pick_terrain_exact,
 };
 use s2_sim::{
-    BuildingSite, GOLDEN_10K_STATE_HASH, HexDir, HexNode, RoadKind, SIM_TICK_MS, SimWorld,
-    WareDestination, WareType, build_road_auto, build_road_steps, demolish_road, place_flag_entity,
+    BuildingKind, BuildingSite, Economy, GOLDEN_10K_STATE_HASH, HexDir, HexNode, RoadKind,
+    SIM_TICK_MS, SimCommand, SimWorld, StorageItem, Tool, Ware, WareDestination, WareType,
+    build_road_auto, build_road_steps, demolish_road, place_flag_entity,
     run_10k_determinism_benchmark,
 };
 use serde::Serialize;
+use std::collections::BTreeMap;
 use wasm_bindgen::prelude::*;
 
 #[derive(Serialize)]
@@ -26,6 +28,34 @@ struct AssetInspectReport {
     width: Option<u16>,
     height: Option<u16>,
     items: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct NationEconomySummary {
+    player: u8,
+    nation: String,
+    style: String,
+    buildings: usize,
+    completed_buildings: usize,
+    buildings_by_kind: BTreeMap<String, usize>,
+    soldiers: u32,
+    soldiers_recruited: u32,
+    produced: BTreeMap<String, u32>,
+    tools_produced: BTreeMap<String, u32>,
+    storage_wares: BTreeMap<String, u32>,
+    storage_professions: BTreeMap<String, u32>,
+}
+
+#[derive(Serialize)]
+struct EconomySummary {
+    active: bool,
+    buildings: usize,
+    completed_buildings: usize,
+    jobs: usize,
+    rejected_deliveries: u32,
+    jobs_created: u32,
+    deliveries_completed: u32,
+    nations: Vec<NationEconomySummary>,
 }
 
 #[wasm_bindgen]
@@ -280,6 +310,165 @@ impl WasmGameEngine {
             .values()
             .map(|f| f.delivered_count)
             .sum()
+    }
+
+    /// Starts a complete growing demo settlement for all four nations (Romans,
+    /// Vikings, Nubians, Asians) with ~30 buildings, starter stock and tool orders.
+    pub fn start_economy_demo(&mut self) -> u32 {
+        self.world.economy =
+            Economy::build_demo_for_all_nations(self.world.width, self.world.height);
+        self.world.economy.buildings.len() as u32
+    }
+
+    pub fn economy_active(&self) -> bool {
+        !self.world.economy.is_empty()
+    }
+
+    pub fn economy_building_count(&self) -> u32 {
+        self.world.economy.buildings.len() as u32
+    }
+
+    pub fn economy_completed_building_count(&self) -> u32 {
+        self.world
+            .economy
+            .buildings
+            .iter()
+            .filter(|b| b.built)
+            .count() as u32
+    }
+
+    pub fn economy_delivery_count(&self) -> u32 {
+        self.world.economy.deliveries_completed
+    }
+
+    pub fn place_building(&mut self, player: u8, kind: u8, x: u16, y: u16) {
+        if let Some(&building_kind) = BuildingKind::ALL.get(kind as usize) {
+            self.world.apply_command(SimCommand::PlaceBuilding {
+                player,
+                kind: building_kind,
+                node: HexNode::new(x, y),
+            });
+        }
+    }
+
+    pub fn set_tool_order(&mut self, player: u8, tool: u8, desired: u16) -> bool {
+        let Some(&t) = Tool::ALL.get(tool as usize) else {
+            return false;
+        };
+        self.world.economy.set_tool_order(player, t, desired);
+        true
+    }
+
+    pub fn set_storage_lock(
+        &mut self,
+        building_id: u32,
+        profession: bool,
+        index: u8,
+        locked: bool,
+    ) -> bool {
+        let Some(item) = storage_item_from_index(profession, index) else {
+            return false;
+        };
+        self.world
+            .economy
+            .set_storage_lock(building_id, item, locked)
+    }
+
+    pub fn set_storage_release(
+        &mut self,
+        building_id: u32,
+        profession: bool,
+        index: u8,
+        release: bool,
+    ) -> bool {
+        let Some(item) = storage_item_from_index(profession, index) else {
+            return false;
+        };
+        self.world
+            .economy
+            .set_storage_release(building_id, item, release)
+    }
+
+    pub fn economy_summary_json(&self) -> String {
+        let eco = &self.world.economy;
+        let mut nations = Vec::with_capacity(eco.players.len());
+        for p in &eco.players {
+            let mut by_kind = BTreeMap::new();
+            let mut own_buildings = 0usize;
+            let mut own_completed = 0usize;
+            let mut soldiers = 0u32;
+            for b in eco.buildings.iter().filter(|b| b.player == p.player) {
+                own_buildings += 1;
+                if b.built {
+                    own_completed += 1;
+                }
+                *by_kind.entry(b.kind.name_de().to_string()).or_insert(0) += 1;
+                soldiers += b.soldiers as u32;
+            }
+            let mut produced = BTreeMap::new();
+            for w in Ware::ALL {
+                let n = p.produced[w.index()];
+                if n > 0 {
+                    produced.insert(w.name_de().to_string(), n);
+                }
+            }
+            let mut tools_produced = BTreeMap::new();
+            for t in Tool::ALL {
+                let n = p.tools_produced[t.index()];
+                if n > 0 {
+                    tools_produced.insert(t.name_de().to_string(), n);
+                }
+            }
+            let mut storage_wares = BTreeMap::new();
+            let mut storage_professions = BTreeMap::new();
+            for w in Ware::ALL {
+                let n = eco.total_ware_in_storages(p.player, w);
+                if n > 0 {
+                    storage_wares.insert(w.name_de().to_string(), n);
+                }
+            }
+            for prof in s2_sim::Profession::ALL {
+                let n = eco.total_profession_in_storages(p.player, prof);
+                if n > 0 {
+                    storage_professions.insert(prof.name_de().to_string(), n);
+                }
+            }
+            nations.push(NationEconomySummary {
+                player: p.player,
+                nation: p.nation.name_de().to_string(),
+                style: format!("{:?}", p.nation.style()),
+                buildings: own_buildings,
+                completed_buildings: own_completed,
+                buildings_by_kind: by_kind,
+                soldiers,
+                soldiers_recruited: p.soldiers_recruited,
+                produced,
+                tools_produced,
+                storage_wares,
+                storage_professions,
+            });
+        }
+        let summary = EconomySummary {
+            active: !eco.is_empty(),
+            buildings: eco.buildings.len(),
+            completed_buildings: eco.buildings.iter().filter(|b| b.built).count(),
+            jobs: eco.jobs.len(),
+            rejected_deliveries: eco.rejected_deliveries,
+            jobs_created: eco.jobs_created,
+            deliveries_completed: eco.deliveries_completed,
+            nations,
+        };
+        serde_json::to_string(&summary).unwrap_or_else(|_| "{}".to_string())
+    }
+}
+
+fn storage_item_from_index(profession: bool, index: u8) -> Option<StorageItem> {
+    if profession {
+        s2_sim::Profession::ALL
+            .get(index as usize)
+            .map(|&p| StorageItem::Profession(p))
+    } else {
+        Ware::ALL.get(index as usize).map(|&w| StorageItem::Ware(w))
     }
 }
 
