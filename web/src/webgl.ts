@@ -333,6 +333,9 @@ void main() {
   } else if (i_kind > 19.5 && i_kind < 20.5) {
     // Fog-of-war remembered ghost building
     sizePx = vec2(72.0, 82.0) * i_scale;
+  } else if (i_kind > 20.5 && i_kind < 21.5) {
+    // Maritime ship (rowboat / transport ship)
+    sizePx = vec2(58.0, 44.0) * i_scale;
   }
 
   float anchorShift = (i_kind > 5.5 && i_kind < 7.5) ? -0.15 : -0.85;
@@ -910,6 +913,47 @@ void main() {
     bool roof = p.y >= roofTop && p.y <= top + 0.04 && abs(p.x) <= roofHalf;
     if (body || roof) {
       outColor = vec4(0.50, 0.62, 0.74, 0.55);
+      return;
+    }
+    discard;
+  }
+
+  if (v_kind > 20.5 && v_kind < 21.5) {
+    // Kind 21: maritime sailing ship / rowboat with hull, mast, sail and team pennant
+    bool big = v_variant > 0.5;
+    float hullHalf = big ? 0.78 : 0.62;
+    float hullY = 0.18;
+    float hullDist = length(vec2(p.x / hullHalf, (p.y - hullY) * (big ? 2.1 : 2.7)));
+    if (hullDist < 0.82 && p.y > -0.05) {
+      vec3 wood = vec3(0.46, 0.29, 0.15) * (1.05 - p.y * 0.25);
+      if (p.y > 0.42) wood *= 0.75;
+      outColor = vec4(wood, 1.0);
+      return;
+    }
+    // Mast(s)
+    bool mast1 = abs(p.x) < 0.055 && p.y > -0.72 && p.y < 0.18;
+    bool mast2 = big && abs(p.x - 0.34) < 0.05 && p.y > -0.60 && p.y < 0.18;
+    if (mast1 || mast2) {
+      outColor = vec4(0.34, 0.23, 0.12, 1.0);
+      return;
+    }
+    // Sails
+    bool sail1 = p.x > 0.05 && p.x < 0.42 && p.y > -0.62 && p.y < -0.02 && (p.x - 0.05) < (p.y + 0.62) * 0.72;
+    bool sail2 = big && p.x > 0.39 && p.x < 0.72 && p.y > -0.50 && p.y < 0.02 && (p.x - 0.39) < (p.y + 0.50) * 0.66;
+    if (sail1 || sail2) {
+      vec3 sail = vec3(0.93, 0.91, 0.85) * (1.0 - p.x * 0.15);
+      if (p.y > -0.30 && p.y < -0.18) {
+        vec3 team = v_owner < 0.5 ? vec3(0.82, 0.22, 0.18)
+                  : (v_owner < 1.5 ? vec3(0.24, 0.44, 0.88)
+                  : (v_owner < 2.5 ? vec3(0.90, 0.72, 0.20) : vec3(0.26, 0.70, 0.42)));
+        sail = team;
+      }
+      outColor = vec4(sail, 1.0);
+      return;
+    }
+    // Bow wake hint
+    if (p.y > 0.55 && p.y < 0.70 && abs(p.x) < hullHalf * 0.9 && fract(p.x * 9.0 + u_timeSec) < 0.45) {
+      outColor = vec4(0.72, 0.86, 0.96, 0.85);
       return;
     }
     discard;

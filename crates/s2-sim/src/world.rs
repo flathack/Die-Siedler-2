@@ -8,6 +8,7 @@ use crate::logistics::{
     LogisticsNetwork, WareDestination, build_road_auto, build_road_steps, demolish_flag,
     demolish_road, place_flag_entity, spawn_ware_at_flag, step_logistics_tick,
 };
+use crate::maritime::{MaritimeState, step_maritime_tick};
 use crate::military::{MilitaryState, step_military_tick};
 use crate::outdoor::{OutdoorState, step_outdoor_tick};
 use crate::rng::DeterministicRng;
@@ -150,6 +151,8 @@ pub struct SimWorld {
     pub outdoor: OutdoorState,
     #[serde(default)]
     pub military: MilitaryState,
+    #[serde(default)]
+    pub maritime: MaritimeState,
 }
 
 impl SimWorld {
@@ -383,6 +386,7 @@ impl SimWorld {
             economy: Economy::new(),
             outdoor: OutdoorState::default(),
             military: MilitaryState::default(),
+            maritime: MaritimeState::default(),
         };
         recompute_all_sites(&mut world, None);
         world
@@ -497,6 +501,7 @@ impl SimWorld {
             economy: Economy::new(),
             outdoor: OutdoorState::default(),
             military: MilitaryState::default(),
+            maritime: MaritimeState::default(),
         };
         recompute_all_sites(&mut world, None);
         world
@@ -665,6 +670,11 @@ impl SimWorld {
         if !self.military.is_empty() {
             step_military_tick(self);
         }
+
+        // 7. Optional maritime logistics, ships and expeditions
+        if !self.maritime.is_empty() {
+            step_maritime_tick(self);
+        }
     }
 
     pub fn step_ticks(&mut self, count: u32) {
@@ -741,6 +751,10 @@ impl SimWorld {
         if !self.military.is_empty() {
             h.write_u8(0xEE);
             self.military.hash_into(&mut h);
+        }
+        if !self.maritime.is_empty() {
+            h.write_u8(0xEF);
+            self.maritime.hash_into(&mut h);
         }
         h.finish()
     }

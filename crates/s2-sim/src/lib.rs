@@ -5,6 +5,7 @@ pub mod economy;
 pub mod hash;
 pub mod hex;
 pub mod logistics;
+pub mod maritime;
 pub mod military;
 pub mod nation;
 pub mod outdoor;
@@ -26,6 +27,12 @@ pub use logistics::{
     RoadAgent, RoadAgentKind, RoadAgentTask, RoadKind, RoadSegment, RoadSlope, WareDestination,
     build_road_auto, build_road_steps, compute_next_hop_road, demolish_flag, demolish_road,
     place_flag_entity, road_edge_slopes, spawn_ware_at_flag, step_logistics_tick,
+};
+pub use maritime::{
+    Expedition, ExpeditionCommand, ExpeditionState, HARBOR_COLONY_BOARDS, HARBOR_COLONY_GRANITE,
+    MaritimeCargo, MaritimeState, MaritimeStats, ROWBOAT_CAPACITY, SHIP_SPEED_PERMILLE,
+    SHIP_TRANSPORT_CAPACITY, Ship, ShipKind, ShipPurpose, command_expedition, find_sea_route,
+    harbor_sea_node, is_sea_node, start_expedition, step_maritime_tick,
 };
 pub use military::{
     CATAPULT_HIT_PERCENT, CATAPULT_RANGE_EDGES, CatapultShot, DUEL_EXCHANGE_TICKS, Duel,

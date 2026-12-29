@@ -895,6 +895,33 @@ pub fn build_entity_instances(world: &SimWorld, alpha: f32, show_building_sites:
         out.extend_from_slice(&[ix, iy, 19.0, shot.owner as f32, 0.0, shot.owner as f32, 1.0]);
     }
 
+    // Maritime ships (kind = 21.0) with sub-tick interpolation between sea nodes.
+    for ship in &world.maritime.ships {
+        if ship.at.x >= w || ship.at.y >= h || ship.next.x >= w || ship.next.y >= h {
+            continue;
+        }
+        let p0 = node_world_pos(ship.at.x, ship.at.y, world.heights[ship.at.index(w)]);
+        let p1 = node_world_pos(ship.next.x, ship.next.y, world.heights[ship.next.index(w)]);
+        let t = if ship.at == ship.next {
+            0.0
+        } else {
+            ((ship.progress_permille as f32) + a * s2_sim::maritime::SHIP_SPEED_PERMILLE as f32)
+                .clamp(0.0, 1000.0)
+                / 1000.0
+        };
+        let ix = p0.0 + (p1.0 - p0.0) * t;
+        let iy = p0.1 + (p1.1 - p0.1) * t;
+        out.extend_from_slice(&[
+            ix,
+            iy,
+            21.0,
+            ship.kind as u8 as f32,
+            ship.heading as u8 as f32,
+            ship.owner as f32,
+            1.0,
+        ]);
+    }
+
     out
 }
 

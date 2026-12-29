@@ -187,6 +187,65 @@ export interface MilitarySummary {
   tick: number;
 }
 
+export interface MaritimeHarborSummary {
+  building_id: number;
+  player: number;
+  x: number;
+  y: number;
+  sea_x: number | null;
+  sea_y: number | null;
+  boards: number;
+  granite: number;
+  builders: number;
+}
+
+export interface ShipSummary {
+  id: number;
+  owner: number;
+  kind: number;
+  kind_name: string;
+  x: number;
+  y: number;
+  next_x: number;
+  next_y: number;
+  heading: number;
+  progress_permille: number;
+  docked_harbor: number | null;
+  purpose: string;
+  cargo_len: number;
+  returning: boolean;
+}
+
+export interface ExpeditionSummary {
+  id: number;
+  player: number;
+  harbor_id: number;
+  state: string;
+  boards: number;
+  granite: number;
+  builder: boolean;
+  ship_id: number | null;
+  colony_harbor_id: number | null;
+  heading: number | null;
+  origin_sea_x: number;
+  origin_sea_y: number;
+}
+
+export interface MaritimeSummary {
+  active: boolean;
+  ships: ShipSummary[];
+  expeditions: ExpeditionSummary[];
+  harbors: MaritimeHarborSummary[];
+  ships_built: number;
+  rowboats_built: number;
+  trade_voyages: number;
+  wares_delivered: number;
+  professions_delivered: number;
+  expeditions_started: number;
+  colonies_founded: number;
+  expeditions_returned: number;
+}
+
 export interface S2DebugApi {
   ready: boolean;
   rendererBackend: () => string;
@@ -246,6 +305,10 @@ export interface S2DebugApi {
   loadCatapultAmmo: (buildingId: number, count: number) => boolean;
   borderStoneAt: (x: number, y: number) => boolean;
   visibilityLevelAt: (player: number, x: number, y: number) => number;
+  startMaritimeDemo: () => number;
+  maritimeSummary: () => MaritimeSummary;
+  startExpedition: (harborId: number) => number;
+  commandExpedition: (expeditionId: number, cmd: number, dir: number) => boolean;
   sampleCanvasStats: () => CanvasSampleStats;
   buildSampleWld: (title: string, width: number, height: number) => Uint8Array;
   importLocalAssets: (
@@ -301,6 +364,7 @@ async function bootstrap(): Promise<void> {
   const hudEconomy = document.getElementById("hud-economy")!;
   const hudOutdoor = document.getElementById("hud-outdoor")!;
   const hudMilitary = document.getElementById("hud-military")!;
+  const hudMaritime = document.getElementById("hud-maritime")!;
 
   const syncHudText = () => {
     hudMapTitle.textContent = engine.map_title();
@@ -324,6 +388,9 @@ async function bootstrap(): Promise<void> {
     hudMilitary.textContent = engine.military_active()
       ? `Militär: ${engine.military_border_stone_count()} Grenzsteine`
       : "Militär: Aus";
+    hudMaritime.textContent = engine.maritime_active()
+      ? `Seefahrt: ${engine.maritime_ship_count()} Schiffe`
+      : "Seefahrt: Aus";
   };
 
   const setBuildingSitesVisible = (visible: boolean) => {
@@ -674,6 +741,17 @@ async function bootstrap(): Promise<void> {
     borderStoneAt: (x: number, y: number) => engine.border_stone_at(x, y),
     visibilityLevelAt: (player: number, x: number, y: number) =>
       engine.visibility_level_at(player, x, y),
+    startMaritimeDemo: () => {
+      const count = engine.start_maritime_demo();
+      renderer.uploadTerrain(engine.terrain_vertices());
+      renderNow(0, performance.now() * 0.001);
+      syncHudText();
+      return count;
+    },
+    maritimeSummary: () => JSON.parse(engine.maritime_summary_json()) as MaritimeSummary,
+    startExpedition: (harborId: number) => engine.start_expedition_cmd(harborId),
+    commandExpedition: (expeditionId: number, cmd: number, dir: number) =>
+      engine.command_expedition_cmd(expeditionId, cmd, dir),
     sampleCanvasStats: () => renderer.sampleCanvasStats(),
     buildSampleWld: (title: string, width: number, height: number) =>
       wasm_build_clean_wld_sample(title, width, height),
