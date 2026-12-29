@@ -7,7 +7,7 @@ use s2_ai::{
 };
 use s2_formats::{
     ArchiveItem, BobFile, DetectedFormat, GerFile, GouraudTable, IffImage, LstArchive, Palette256,
-    RtxMission, SoundEntry, WldMap, XmidiSong,
+    RtxMission, SoundEntry, UndergroundResource, WldMap, XmidiSong,
 };
 use s2_render::atlas::{
     RenderBuildingKind, RenderConstructionStage, RenderCropStage, RenderProfession, RenderSignKind,
@@ -19,12 +19,15 @@ use s2_render::{
     pick_terrain_exact,
 };
 use s2_sim::{
-    BuildingKind, BuildingSite, Economy, ExpeditionCommand, GOLDEN_10K_STATE_HASH, HexDir, HexNode,
-    MaritimeState, MilitaryState, Nation, OutdoorRole, OutdoorState, RoadKind, SIM_TICK_MS,
-    ShipKind, ShipPurpose, SimCommand, SimWorld, StorageItem, Tool, Ware, WareDestination,
-    WareType, build_road_auto, build_road_steps, command_expedition, demolish_road, find_sea_route,
-    fire_catapult, harbor_sea_node, launch_attack, place_flag_entity, populate_outdoor_demo,
-    run_10k_determinism_benchmark, start_expedition, step_military_tick, step_toroidal,
+    BiomeKind, BuildingKind, BuildingSite, CampaignKind, CampaignProgress, Economy, EditorBrush,
+    ExpeditionCommand, FreePlayState, GOLDEN_10K_STATE_HASH, GameArchive, GameSpeed, HexDir,
+    HexNode, MaritimeState, MatchConfig, MilitaryState, Nation, OutdoorRole, OutdoorState,
+    RoadKind, SIM_TICK_MS, ShipKind, ShipPurpose, SimCommand, SimWorld, StorageItem, Tool, Ware,
+    WareDestination, WareType, apply_editor_brush, build_road_auto, build_road_steps,
+    command_expedition, demolish_road, export_world_wld, find_sea_route, fire_catapult,
+    harbor_sea_node, import_world_wld, launch_attack, objective_met, place_flag_entity,
+    populate_outdoor_demo, run_10k_determinism_benchmark, start_campaign_mission, start_expedition,
+    step_military_tick, step_toroidal, validate_start,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -354,6 +357,12 @@ pub struct WasmGameEngine {
     show_sites: bool,
     showcase_props: Vec<ShowcaseProp>,
     ai_settlement_enabled: bool,
+    campaign_progress: CampaignProgress,
+    campaign_current: Option<(CampaignKind, u8)>,
+    free_play_state: Option<FreePlayState>,
+    split_mode: bool,
+    camera2: Camera2D,
+    editor_mode: bool,
 }
 
 #[wasm_bindgen]
@@ -380,6 +389,12 @@ impl WasmGameEngine {
             show_sites: false,
             showcase_props: Vec::new(),
             ai_settlement_enabled: false,
+            campaign_progress: CampaignProgress::default(),
+            campaign_current: None,
+            free_play_state: None,
+            split_mode: false,
+            camera2: Camera2D::new(1280.0, 720.0),
+            editor_mode: false,
         }
     }
 
@@ -408,6 +423,10 @@ impl WasmGameEngine {
         self.terrain_dirty = false;
         self.showcase_props.clear();
         self.map_title = title.clone();
+        self.campaign_current = None;
+        self.free_play_state = None;
+        self.editor_mode = false;
+        self.split_mode = false;
         Ok(title)
     }
 
@@ -1846,6 +1865,534 @@ impl WasmGameEngine {
         serde_json::to_string(&meta).unwrap_or_else(|_| "{}".to_string())
     }
 
+    // ---------------- Issue #73: Campaigns, Free Play, Split Screen & Editor ----------------
+
+    fn center_camera_on_player_hq(&mut self, player: u8) {
+        if let Some(b) = self
+            .world
+            .economy
+            .buildings
+            .iter()
+            .find(|b| b.player == player && b.kind == BuildingKind::Headquarters)
+        {
+            let (wx, wy) = node_world_pos(
+                b.node.x,
+                b.node.y,
+                self.world.heights[b.node.index(self.world.width)],
+            );
+            self.camera.center_x = wx;
+            self.camera.center_y = wy;
+        }
+    }
+
+    pub fn campaign_summary_json(&self) -> String {
+        let mut camps = Vec::new();
+        for kind in CampaignKind::ALL {
+            let mut missions = Vec::new();
+            for (idx, m) in kind.missions().iter().enumerate() {
+                let chapter = idx as u8;
+                missions.push(serde_json::json!({
+                    "chapter": chapter,
+                    "title": m.title,
+                    "briefing": m.briefing,
+                    "objective": m.objective.description(),
+                    "unlocked": self.campaign_progress.is_unlocked(kind, chapter),
+                    "completed": self.campaign_progress.is_completed(kind, chapter),
+                }));
+            }
+            camps.push(serde_json::json!({
+                "kind": kind.index(),
+                "name": kind.name_de(),
+                "mission_count": kind.mission_count(),
+                "unlocked_count": self.campaign_progress.unlocked_count(kind),
+                "missions": missions,
+            }));
+        }
+        let current = self.campaign_current.map(|(kind, chapter)| {
+            let def = &kind.missions()[chapter as usize];
+            serde_json::json!({
+                "kind": kind.index(),
+                "chapter": chapter,
+                "title": def.title,
+                "briefing": def.briefing,
+                "objective": def.objective.description(),
+                "objective_met": objective_met(&self.world, def.objective),
+            })
+        });
+        serde_json::json!({
+            "campaigns": camps,
+            "current": current,
+        })
+        .to_string()
+    }
+
+    pub fn start_campaign_mission_cmd(&mut self, campaign: u8, chapter: u8) -> bool {
+        let kind = match campaign {
+            0 => CampaignKind::Roman,
+            _ => CampaignKind::World,
+        };
+        if !self.campaign_progress.is_unlocked(kind, chapter) {
+            return false;
+        }
+        let Some((world, def)) = start_campaign_mission(kind, chapter) else {
+            return false;
+        };
+        self.world = world;
+        self.campaign_current = Some((kind, chapter));
+        self.free_play_state = None;
+        self.split_mode = false;
+        self.editor_mode = false;
+        self.ai_settlement_enabled = false;
+        self.map_title = format!("{} – {}", kind.name_de(), def.title);
+        self.terrain_dirty = true;
+        self.cached_terrain = build_terrain_mesh(&self.world);
+        self.center_camera_on_player_hq(0);
+        true
+    }
+
+    pub fn complete_campaign_mission_cmd(&mut self) -> bool {
+        let Some((kind, chapter)) = self.campaign_current else {
+            return false;
+        };
+        self.campaign_progress
+            .try_complete(&self.world, kind, chapter)
+    }
+
+    pub fn start_free_play_cmd(&mut self, config_json: &str) -> bool {
+        let Ok(mut config) = serde_json::from_str::<MatchConfig>(config_json) else {
+            return false;
+        };
+        if config.validate().is_err() {
+            return false;
+        }
+        config.players.sort_by_key(|p| p.player);
+        let n = config.players.len();
+        let mut world = SimWorld::generate_standalone_island(64, 64, 0x4652_4545_504C_4159);
+        world.economy = Economy::new();
+        world.hq_nodes.clear();
+        let w = world.width;
+        let h = world.height;
+        let anchors = [
+            (16, 32),
+            (48, 32),
+            (32, 16),
+            (32, 48),
+            (20, 20),
+            (44, 20),
+            (32, 36),
+        ];
+        for slot in &config.players {
+            let _player = world.economy.add_player(slot.nation);
+            let (ax, ay) = anchors[(slot.player as usize) % anchors.len()];
+            let mut hq_node = HexNode::new(ax, ay);
+            'find: for ring in 0..12i32 {
+                for dir in HexDir::ALL {
+                    let mut candidate = HexNode::new(ax, ay);
+                    for _ in 0..ring {
+                        candidate = step_toroidal(
+                            candidate,
+                            if ring == 0 { dir } else { HexDir::East },
+                            w,
+                            h,
+                        );
+                    }
+                    if building_site_ok(&world, candidate)
+                        && !world.economy.has_building_at(candidate)
+                    {
+                        hq_node = candidate;
+                        break 'find;
+                    }
+                    let _ = dir;
+                }
+            }
+            let hq_id = world.economy.spawn_headquarters(slot.player, hq_node);
+            world.economy.seed_demo_stock(slot.player, hq_id);
+            world.hq_nodes.push((slot.player, slot.nation, hq_node));
+        }
+        world.flags.fill(false);
+        world.military = MilitaryState::new_for_world(w, h);
+        world.military.ensure_players(n, w, h);
+        world.outdoor = OutdoorState::new_for_world(w, h);
+        step_military_tick(&mut world);
+        let Ok(state) = FreePlayState::new(config) else {
+            return false;
+        };
+        self.world = world;
+        self.free_play_state = Some(state);
+        self.campaign_current = None;
+        self.split_mode = false;
+        self.editor_mode = false;
+        self.ai_settlement_enabled = false;
+        self.map_title = format!("Freies Spiel ({} Parteien)", n);
+        self.terrain_dirty = true;
+        self.cached_terrain = build_terrain_mesh(&self.world);
+        self.center_camera_on_player_hq(0);
+        true
+    }
+
+    pub fn free_play_summary_json(&self) -> String {
+        let Some(state) = &self.free_play_state else {
+            return "{}".to_string();
+        };
+        let players: Vec<serde_json::Value> = state
+            .config
+            .players
+            .iter()
+            .map(|slot| {
+                let buildings = self
+                    .world
+                    .economy
+                    .buildings
+                    .iter()
+                    .filter(|b| b.player == slot.player)
+                    .count();
+                let built = self
+                    .world
+                    .economy
+                    .buildings
+                    .iter()
+                    .filter(|b| b.player == slot.player && b.built)
+                    .count();
+                serde_json::json!({
+                    "player": slot.player,
+                    "nation": slot.nation.name_de(),
+                    "is_ai": slot.is_ai,
+                    "buildings": buildings,
+                    "completed_buildings": built,
+                })
+            })
+            .collect();
+        let mut alliances = Vec::new();
+        for a in 0..7u8 {
+            for b in (a + 1)..7u8 {
+                if state.alliances.are_allied(a, b) {
+                    alliances.push(serde_json::json!({"a": a, "b": b}));
+                }
+            }
+        }
+        serde_json::json!({
+            "active": true,
+            "players": players,
+            "alliances": alliances,
+            "speed_label": state.config.speed.label(),
+            "speed_permille": state.config.speed.multiplier_permille(),
+            "victory": state.config.victory.name_de(),
+            "victory_text": state.victory_text,
+            "winner": state.winner,
+            "tick": self.world.tick,
+        })
+        .to_string()
+    }
+
+    pub fn set_game_speed_cmd(&mut self, speed_code: u8) -> bool {
+        let speed = match speed_code {
+            0 => GameSpeed::Paused,
+            1 => GameSpeed::Half,
+            2 => GameSpeed::Normal,
+            4 => GameSpeed::Double,
+            8 => GameSpeed::Quad,
+            16 => GameSpeed::Octuple,
+            _ => return false,
+        };
+        if let Some(state) = &mut self.free_play_state {
+            state.set_speed(speed);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn game_speed_permille(&self) -> u32 {
+        self.free_play_state
+            .as_ref()
+            .map(|s| s.config.speed.multiplier_permille())
+            .unwrap_or(1000)
+    }
+
+    pub fn set_alliance_cmd(&mut self, a: u8, b: u8, allied: bool) -> bool {
+        self.free_play_state
+            .as_mut()
+            .map(|s| s.set_alliance(a, b, allied).is_ok())
+            .unwrap_or(false)
+    }
+
+    pub fn check_victory_cmd(&mut self) -> i32 {
+        let state = std::mem::take(&mut self.free_play_state);
+        let Some(mut state) = state else {
+            return -1;
+        };
+        let result = state
+            .check_victory(&self.world)
+            .map(|w| w as i32)
+            .unwrap_or(-1);
+        self.free_play_state = Some(state);
+        result
+    }
+
+    pub fn save_game_json(&self) -> String {
+        let archive = GameArchive::new(
+            self.world.clone(),
+            self.campaign_progress.clone(),
+            self.free_play_state.clone(),
+        );
+        archive
+            .to_bytes()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default()
+    }
+
+    pub fn load_game_json(&mut self, json: &str) -> bool {
+        let Ok(archive) = GameArchive::from_bytes(json.as_bytes()) else {
+            return false;
+        };
+        self.world = archive.world;
+        self.campaign_progress = archive.campaign;
+        self.free_play_state = archive.free_play;
+        self.campaign_current = None;
+        self.split_mode = false;
+        self.editor_mode = false;
+        self.ai_settlement_enabled = false;
+        self.terrain_dirty = true;
+        self.cached_terrain = build_terrain_mesh(&self.world);
+        self.center_camera_on_player_hq(0);
+        self.map_title = "Geladener Spielstand".to_string();
+        true
+    }
+
+    // ---- Split screen (2 independent cameras / actions) ----
+
+    pub fn start_split_screen_demo(&mut self) -> u32 {
+        let config = MatchConfig::free_play(2).expect("valid 2-player setup");
+        if !self.start_free_play_cmd(&serde_json::to_string(&config).unwrap_or_default()) {
+            return 0;
+        }
+        self.split_mode = true;
+        self.ai_settlement_enabled = false;
+        self.map_title = "Splitscreen (2 Spieler)".to_string();
+        self.center_camera_on_player_hq(0);
+        self.center_camera2_on_player(1);
+        2
+    }
+
+    fn center_camera2_on_player(&mut self, player: u8) {
+        if let Some(b) = self
+            .world
+            .economy
+            .buildings
+            .iter()
+            .find(|b| b.player == player && b.kind == BuildingKind::Headquarters)
+        {
+            let (wx, wy) = node_world_pos(
+                b.node.x,
+                b.node.y,
+                self.world.heights[b.node.index(self.world.width)],
+            );
+            self.camera2.center_x = wx;
+            self.camera2.center_y = wy;
+        }
+    }
+
+    pub fn split_screen_active(&self) -> bool {
+        self.split_mode
+    }
+
+    pub fn set_viewport2(&mut self, width: f32, height: f32) {
+        self.camera2.viewport_w = width.max(1.0);
+        self.camera2.viewport_h = height.max(1.0);
+    }
+
+    pub fn pan_camera2(&mut self, dx_screen: f32, dy_screen: f32) {
+        self.camera2.center_x -= dx_screen / self.camera2.zoom;
+        self.camera2.center_y -= dy_screen / self.camera2.zoom;
+    }
+
+    pub fn zoom_at_cursor2(&mut self, screen_x: f32, screen_y: f32, factor: f32) {
+        self.camera2.zoom_at_cursor(screen_x, screen_y, factor);
+    }
+
+    pub fn camera_state2(&self) -> Float32Array {
+        Float32Array::from(
+            [
+                self.camera2.center_x,
+                self.camera2.center_y,
+                self.camera2.zoom,
+                self.camera2.viewport_w,
+                self.camera2.viewport_h,
+            ]
+            .as_slice(),
+        )
+    }
+
+    pub fn pick_screen_node2(&self, screen_x: f32, screen_y: f32) -> Uint16Array {
+        let (wx, wy) = self.camera2.screen_to_world(screen_x, screen_y);
+        let hit = pick_terrain_exact(&self.world, wx, wy);
+        let idx = hit.node.index(self.world.width);
+        let site = self.world.building_sites[idx] as u16;
+        Uint16Array::from(
+            [
+                hit.node.x,
+                hit.node.y,
+                hit.elevation as u16,
+                site,
+                u16::from(hit.is_up_triangle),
+            ]
+            .as_slice(),
+        )
+    }
+
+    pub fn place_flag_for_player(&mut self, player: u8, x: u16, y: u16) -> u32 {
+        let node = HexNode::new(x, y);
+        if x >= self.world.width || y >= self.world.height {
+            return 0;
+        }
+        self.world
+            .apply_command(SimCommand::PlaceFlag { player, node });
+        self.world.logistics.flag_id_at_node(node).unwrap_or(0)
+    }
+
+    // ---- In-game map editor ----
+
+    pub fn editor_begin(&mut self) -> bool {
+        self.world = SimWorld::generate_standalone_island(64, 64, 0x4544_4954_4F52);
+        self.editor_mode = true;
+        self.campaign_current = None;
+        self.free_play_state = None;
+        self.split_mode = false;
+        self.ai_settlement_enabled = false;
+        self.map_title = "Karteneditor".to_string();
+        self.terrain_dirty = true;
+        self.cached_terrain = build_terrain_mesh(&self.world);
+        true
+    }
+
+    pub fn editor_active(&self) -> bool {
+        self.editor_mode
+    }
+
+    pub fn editor_apply_brush_cmd(&mut self, x: u16, y: u16, brush: u8, param: u8) -> bool {
+        let node = HexNode::new(x, y);
+        if x >= self.world.width || y >= self.world.height {
+            return false;
+        }
+        let b = match brush {
+            0 => EditorBrush::Raise(param.max(1)),
+            1 => EditorBrush::Lower(param.max(1)),
+            2 => EditorBrush::BiomeUp(biome_from_u8(param)),
+            3 => EditorBrush::BiomeDown(biome_from_u8(param)),
+            4 => EditorBrush::Tree(param.clamp(1, 4)),
+            5 => EditorBrush::Granite(param.clamp(1, 6)),
+            6 => EditorBrush::Critter(param),
+            7 => EditorBrush::Resource(match param {
+                1 => UndergroundResource::Water(4),
+                2 => UndergroundResource::Coal(4),
+                3 => UndergroundResource::Iron(4),
+                4 => UndergroundResource::Gold(4),
+                5 => UndergroundResource::Granite(4),
+                6 => UndergroundResource::Fish(4),
+                _ => UndergroundResource::None,
+            }),
+            8 => EditorBrush::Hq(param.min(6)),
+            _ => EditorBrush::ClearObject,
+        };
+        let ok = apply_editor_brush(&mut self.world, node, b);
+        if ok {
+            self.terrain_dirty = true;
+            self.cached_terrain = build_terrain_mesh(&self.world);
+        }
+        ok
+    }
+
+    pub fn editor_node_state(&self, x: u16, y: u16) -> Uint16Array {
+        if x >= self.world.width || y >= self.world.height {
+            return Uint16Array::from([0u16; 6].as_slice());
+        }
+        let idx = HexNode::new(x, y).index(self.world.width);
+        Uint16Array::from(
+            [
+                self.world.heights[idx] as u16,
+                self.world.tri_up[idx] as u16,
+                self.world.tri_down[idx] as u16,
+                self.world.tree_age[idx] as u16,
+                self.world.granite[idx] as u16,
+                match self.world.resources[idx] {
+                    UndergroundResource::None => 0,
+                    UndergroundResource::Water(_) => 1,
+                    UndergroundResource::Coal(_) => 2,
+                    UndergroundResource::Iron(_) => 3,
+                    UndergroundResource::Gold(_) => 4,
+                    UndergroundResource::Granite(_) => 5,
+                    UndergroundResource::Fish(_) => 6,
+                },
+            ]
+            .as_slice(),
+        )
+    }
+
+    pub fn editor_validate_json(&self) -> String {
+        let v = validate_start(&self.world);
+        serde_json::json!({
+            "valid": v.valid,
+            "errors": v.errors,
+            "hq_count": v.hq_count,
+            "buildable_tiles": v.buildable_tiles,
+            "has_coal": v.has_coal,
+            "has_iron": v.has_iron,
+            "has_gold": v.has_gold,
+            "has_granite": v.has_granite,
+            "has_water": v.has_water,
+            "has_fish": v.has_fish,
+            "critters": self.world.critters.len(),
+            "hq_nodes": self.world.hq_nodes.iter().map(|&(pid, _, n)| serde_json::json!({"player": pid, "x": n.x, "y": n.y})).collect::<Vec<_>>(),
+        })
+        .to_string()
+    }
+
+    pub fn editor_export_wld(&self, title: &str) -> Uint8Array {
+        let bytes = export_world_wld(&self.world, title);
+        Uint8Array::from(bytes.as_slice())
+    }
+
+    pub fn editor_import_wld(&mut self, bytes: &[u8], seed: u32) -> Result<String, JsValue> {
+        match import_world_wld(bytes, seed as u64) {
+            Ok(mut world) => {
+                world.economy = Economy::new();
+                world.military = MilitaryState::new_for_world(world.width, world.height);
+                world.outdoor = OutdoorState::new_for_world(world.width, world.height);
+                let title = format!("{}x{}", world.width, world.height);
+                self.world = world;
+                self.editor_mode = true;
+                self.campaign_current = None;
+                self.free_play_state = None;
+                self.split_mode = false;
+                self.terrain_dirty = true;
+                self.cached_terrain = build_terrain_mesh(&self.world);
+                Ok(title)
+            }
+            Err(e) => Err(JsValue::from_str(&e)),
+        }
+    }
+
+    pub fn editor_test_play(&mut self) -> bool {
+        let Some(&(pid, nation, hq_node)) = self.world.hq_nodes.first() else {
+            return false;
+        };
+        self.world.economy = Economy::new();
+        let p = self.world.economy.add_player(nation);
+        let hq = self.world.economy.spawn_headquarters(p, hq_node);
+        self.world.economy.seed_demo_stock(p, hq);
+        self.world.military = MilitaryState::new_for_world(self.world.width, self.world.height);
+        self.world
+            .military
+            .ensure_players(1, self.world.width, self.world.height);
+        self.world.outdoor = OutdoorState::new_for_world(self.world.width, self.world.height);
+        self.editor_mode = false;
+        self.map_title = format!("Testspiel (Spieler {pid})");
+        self.terrain_dirty = true;
+        self.cached_terrain = build_terrain_mesh(&self.world);
+        self.center_camera_on_player_hq(0);
+        true
+    }
+
     pub fn economy_summary_json(&self) -> String {
         let eco = &self.world.economy;
         let mut nations = Vec::with_capacity(eco.players.len());
@@ -2473,4 +3020,31 @@ pub fn wasm_build_clean_bob_sample() -> Uint8Array {
     }
 
     Uint8Array::from(out.as_slice())
+}
+
+fn biome_from_u8(v: u8) -> BiomeKind {
+    match v % 11 {
+        0 => BiomeKind::DeepWater,
+        1 => BiomeKind::ShallowWater,
+        2 => BiomeKind::SandBeach,
+        3 => BiomeKind::Meadow,
+        4 => BiomeKind::FlowerMeadow,
+        5 => BiomeKind::Steppe,
+        6 => BiomeKind::MountainMeadow,
+        7 => BiomeKind::MountainRock,
+        8 => BiomeKind::SnowPeak,
+        9 => BiomeKind::Swamp,
+        _ => BiomeKind::Lava,
+    }
+}
+
+fn building_site_ok(world: &SimWorld, node: HexNode) -> bool {
+    if node.x >= world.width || node.y >= world.height {
+        return false;
+    }
+    let idx = node.index(world.width);
+    matches!(
+        world.building_sites[idx],
+        BuildingSite::Hut | BuildingSite::House | BuildingSite::Castle | BuildingSite::Harbor
+    )
 }

@@ -371,3 +371,28 @@ body,
 #lupe-canvas {
   height: 180px;
 }
+
+
+/* ---- Split screen (#73) ---- */
+#game-canvas {
+  position: fixed;
+  top: 0;
+  left: 0;
+}
+#game-canvas-p2 {
+  display: none;
+  position: fixed;
+  top: 0;
+  left: 50%;
+  width: 50%;
+  height: 100%;
+  background: #0d1b2a;
+  cursor: crosshair;
+  z-index: 1;
+}
+#app-root.split-screen #game-canvas {
+  width: 50%;
+}
+#app-root.split-screen #game-canvas-p2 {
+  display: block;
+}

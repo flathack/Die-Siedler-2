@@ -128,6 +128,7 @@ interface WinRecord {
 const windows = new Map<string, WinRecord>();
 let zTop = 600;
 let magnifierTarget: { x: number; y: number } | null = null;
+let editorBrush: { brush: number; param: number } = { brush: 0, param: 1 };
 let dragState: { win: WinRecord; offX: number; offY: number } | null = null;
 
 function rootEl(): HTMLElement {
@@ -1057,6 +1058,344 @@ function startMagnifierLoop() {
   requestAnimationFrame(step);
 }
 
+// ---------------- Campaigns, Free Play, Editor (#73) ----------------
+
+function openKampagnen() {
+  openGlobal("kampagnen", "Kampagnen", (win) => {
+    const summary = dbg().campaignSummary();
+    const sections = summary.campaigns
+      .map(
+        (camp) => `<div class="s2-subpanel">
+          <h4>${camp.name} (${camp.unlocked_count}/${camp.mission_count} freigeschaltet)</h4>
+          <div class="s2-campaign-grid">
+            ${camp.missions
+              .map(
+                (m) => `<button class="s2-btn s2-btn-small ${m.completed ? "s2-active" : ""}"
+                  data-testid="campaign-${camp.kind}-${m.chapter}"
+                  data-kind="${camp.kind}" data-chapter="${m.chapter}"
+                  ${m.unlocked ? "" : "disabled"}>
+                  ${m.completed ? "✓" : m.unlocked ? "▶" : "🔒"} ${m.chapter + 1}. ${m.title.replace(/^[^:]+:\s*/, "")}
+                </button>`
+              )
+              .join("")}
+          </div>
+        </div>`
+      )
+      .join("");
+    const current = summary.current
+      ? `<div class="s2-subpanel" data-testid="campaign-briefing">
+          <h4 data-testid="campaign-current-title">${summary.current.title}</h4>
+          <p data-testid="campaign-current-briefing">${summary.current.briefing}</p>
+          <p class="s2-hint">Ziel: <span data-testid="campaign-objective">${summary.current.objective}</span>
+            (${summary.current.objective_met ? "erfüllt" : "offen"})</p>
+          <button class="s2-btn" data-testid="campaign-complete">Kapitel abschließen</button>
+          <span class="s2-hint" data-testid="campaign-status"></span>
+        </div>`
+      : `<p class="s2-hint">Wähle ein freigeschaltetes Kapitel. Lokale importierte .WLD/.RTX/.GER-Karten werden automatisch mitgenutzt.</p>`;
+    setBody(
+      win,
+      `<div class="s2-window-scroll" data-testid="kampagnen-content">${sections}${current}</div>`
+    );
+    win.body.querySelectorAll<HTMLElement>("[data-kind]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const kind = Number(btn.dataset.kind);
+        const chapter = Number(btn.dataset.chapter);
+        dbg().startCampaignMission(kind, chapter);
+        win.refresh?.();
+      });
+    });
+    attachClick(win, '[data-testid="campaign-complete"]', () => {
+      const ok = dbg().completeCampaignMission();
+      const status = win.body.querySelector('[data-testid="campaign-status"]');
+      if (status) status.textContent = ok ? "Kapitel abgeschlossen!" : "Ziel noch nicht erfüllt.";
+      win.refresh?.();
+    });
+  });
+}
+
+function downloadBlob(data: BlobPart, filename: string, mime: string) {
+  const blob = new Blob([data], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function openFreiesSpiel() {
+  openGlobal("freies_spiel", "Freies Spiel", (win) => {
+    const summary = dbg().freePlaySummary();
+    if (!summary.active) {
+      const countOptions = [2, 3, 4, 5, 6, 7]
+        .map((n) => `<option value="${n}" ${n === 4 ? "selected" : ""}>${n} Parteien</option>`)
+        .join("");
+      const nations = ["Romans", "Vikings", "Nubians", "Asians"];
+      const nationNames = ["Römer", "Wikinger", "Nubier", "Asiaten"];
+      const playerRows = Array.from({ length: 7 }, (_, i) => {
+        const defNation = nations[i % 4];
+        return `<div class="s2-fp-row" data-player="${i}">
+          <span>Spieler ${i + 1}</span>
+          <select data-testid="free-nation-${i}" data-fp-nation="${i}">
+            ${nations
+              .map(
+                (v, k) =>
+                  `<option value="${v}" ${v === defNation ? "selected" : ""}>${nationNames[k]}</option>`
+              )
+              .join("")}
+          </select>
+          <label><input type="checkbox" data-testid="free-ai-${i}" data-fp-ai="${i}" ${i === 0 ? "" : "checked"} /> KI</label>
+        </div>`;
+      }).join("");
+      setBody(
+        win,
+        `<div class="s2-window-scroll" data-testid="freies-spiel-setup">
+          <p class="s2-hint">Freies Spiel: bis zu 7 Parteien, Völkerwahl, Mensch/KI, Siegbedingung</p>
+          <label>Parteien: <select data-testid="free-player-count">${countOptions}</select></label>
+          <label style="margin-left:10px">Sieg:
+            <select data-testid="free-victory">
+              <option value="domination">Alleinherrschaft</option>
+              <option value="territory60">Gebietsanteil 60%</option>
+              <option value="economyBread">Wirtschaftsziel: 100 Brot</option>
+            </select>
+          </label>
+          <div class="s2-fp-players">${playerRows}</div>
+          <div class="s2-btn-row">
+            <button class="s2-btn" data-testid="free-start">Freies Spiel starten</button>
+            <button class="s2-btn" data-testid="free-load-match" type="button">Spielstand laden…</button>
+            <input type="file" data-testid="free-load-input" accept=".json,application/json" hidden />
+          </div>
+        </div>`
+      );
+      const updateVisibility = () => {
+        const count = Number(
+          (win.body.querySelector('[data-testid="free-player-count"]') as HTMLSelectElement).value
+        );
+        win.body.querySelectorAll<HTMLElement>(".s2-fp-row").forEach((row, i) => {
+          row.style.opacity = i < count ? "1" : "0.25";
+        });
+      };
+      updateVisibility();
+      win.body
+        .querySelector<HTMLSelectElement>('[data-testid="free-player-count"]')!
+        .addEventListener("change", updateVisibility);
+      attachClick(win, '[data-testid="free-start"]', () => {
+        const count = Number(
+          (win.body.querySelector('[data-testid="free-player-count"]') as HTMLSelectElement).value
+        );
+        const victorySel = (
+          win.body.querySelector('[data-testid="free-victory"]') as HTMLSelectElement
+        ).value;
+        const victory =
+          victorySel === "territory60"
+            ? { TerritoryShare: 60 }
+            : victorySel === "economyBread"
+              ? { EconomyGoal: ["Bread", 100] }
+              : "Domination";
+        const players = Array.from({ length: count }, (_, i) => ({
+          player: i,
+          nation: (
+            win.body.querySelector(`[data-fp-nation="${i}"]`) as HTMLSelectElement
+          ).value,
+          is_ai: (win.body.querySelector(`[data-fp-ai="${i}"]`) as HTMLInputElement).checked,
+        }));
+        const config = { players, victory, speed: "Normal" };
+        dbg().startFreePlay(JSON.stringify(config));
+        win.refresh?.();
+      });
+      const loadInput = win.body.querySelector<HTMLInputElement>(
+        '[data-testid="free-load-input"]'
+      )!;
+      attachClick(win, '[data-testid="free-load-match"]', () => loadInput.click());
+      loadInput.addEventListener("change", async () => {
+        const file = loadInput.files?.[0];
+        if (!file) return;
+        const text = await file.text();
+        if (dbg().loadGame(text)) {
+          win.refresh?.();
+          notifyRefresh();
+        }
+      });
+    } else {
+      const players = summary.players ?? [];
+      const alliances = summary.alliances ?? [];
+      const allied = (a: number, b: number) =>
+        alliances.some((x) => (x.a === a && x.b === b) || (x.a === b && x.b === a));
+      const playerRows = players
+        .map(
+          (p) => `<div class="s2-fp-row">
+            <span>Spieler ${p.player + 1}</span>
+            <span>${p.nation}</span>
+            <span>${p.is_ai ? "KI" : "Mensch"}</span>
+            <span>${p.completed_buildings}/${p.buildings} Gebäude</span>
+          </div>`
+        )
+        .join("");
+      const speeds: Array<[number, string]> = [
+        [0, "Pause"],
+        [1, "0.5x"],
+        [2, "1x"],
+        [4, "2x"],
+        [8, "4x"],
+        [16, "8x"],
+      ];
+      const speedButtons = speeds
+        .map(
+          ([code, label]) =>
+            `<button class="s2-btn s2-btn-small ${summary.speed_permille === code * 500 ? "s2-active" : ""}"
+              data-testid="speed-${code}" data-speed="${code}">${label}</button>`
+        )
+        .join("");
+      const allianceButtons =
+        players.length >= 2
+          ? [
+              `<button class="s2-btn s2-btn-small ${allied(0, 1) ? "s2-active" : ""}" data-testid="alliance-0-1">Bündnis 1–2</button>`,
+              players.length >= 3
+                ? `<button class="s2-btn s2-btn-small ${allied(0, 2) ? "s2-active" : ""}" data-testid="alliance-0-2">Bündnis 1–3</button>`
+                : "",
+            ].join("")
+          : "";
+      setBody(
+        win,
+        `<div class="s2-window-scroll" data-testid="freies-spiel-active">
+          <p class="s2-hint" data-testid="free-summary-line">
+            ${players.length} Parteien · Geschwindigkeit: <b data-testid="free-speed-label">${summary.speed_label}</b>
+            · Sieg: <span data-testid="free-victory-label">${summary.victory}</span>
+          </p>
+          <div data-testid="free-players">${playerRows}</div>
+          <div class="s2-subpanel"><h4>Spielgeschwindigkeit</h4><div class="s2-btn-row">${speedButtons}</div></div>
+          <div class="s2-subpanel"><h4>Bündnisse</h4><div class="s2-btn-row">${allianceButtons}</div></div>
+          <div class="s2-subpanel">
+            <p data-testid="free-winner">${summary.victory_text || "Kein Sieger"}</p>
+            <div class="s2-btn-row">
+              <button class="s2-btn" data-testid="free-check-victory">Sieg prüfen</button>
+              <button class="s2-btn" data-testid="free-save">Spielstand speichern</button>
+              <button class="s2-btn" data-testid="free-load-match" type="button">Spielstand laden…</button>
+              <input type="file" data-testid="free-load-input" accept=".json,application/json" hidden />
+            </div>
+          </div>
+        </div>`
+      );
+      win.body.querySelectorAll<HTMLElement>("[data-speed]").forEach((bt) => {
+        bt.addEventListener("click", () => {
+          dbg().setGameSpeed(Number(bt.dataset.speed));
+          win.refresh?.();
+        });
+      });
+      win.body.querySelectorAll<HTMLElement>('[data-testid^="alliance-"]').forEach((bt) => {
+        if (bt.tagName !== "BUTTON") return;
+        const [, a, b] = bt.dataset.testid!.split("-");
+        const isAllied = allied(Number(a), Number(b));
+        bt.addEventListener("click", () => {
+          dbg().setAlliance(Number(a), Number(b), !isAllied);
+          win.refresh?.();
+        });
+      });
+      attachClick(win, '[data-testid="free-check-victory"]', () => {
+        dbg().checkVictory();
+        win.refresh?.();
+      });
+      attachClick(win, '[data-testid="free-save"]', () => {
+        downloadBlob(dbg().saveGame(), "siedler2-spielstand.json", "application/json");
+      });
+      const loadInput = win.body.querySelector<HTMLInputElement>(
+        '[data-testid="free-load-input"]'
+      )!;
+      attachClick(win, '[data-testid="free-load-match"]', () => loadInput.click());
+      loadInput.addEventListener("change", async () => {
+        const file = loadInput.files?.[0];
+        if (!file) return;
+        const text = await file.text();
+        if (dbg().loadGame(text)) {
+          win.refresh?.();
+          notifyRefresh();
+        }
+      });
+    }
+  });
+}
+
+function notifyRefresh() {
+  window.dispatchEvent(new CustomEvent("s2-ui-refresh"));
+}
+
+function openEditor() {
+  const win = openGlobal("editor", "Karteneditor", (win) => {
+    if (!dbg().editorActive()) {
+      dbg().editorBegin();
+      editorBrush = { brush: 0, param: 1 };
+    }
+    const tools: Array<{ id: string; label: string; brush: number; param: number }> = [
+      { id: "raise", label: "Höhe +", brush: 0, param: 1 },
+      { id: "lower", label: "Höhe −", brush: 1, param: 1 },
+      { id: "biome", label: "Biom: Wiese", brush: 2, param: 3 },
+      { id: "tree", label: "Baum", brush: 4, param: 4 },
+      { id: "granite", label: "Granit", brush: 5, param: 4 },
+      { id: "critter", label: "Tier", brush: 6, param: 1 },
+      { id: "resource", label: "Rohstoff: Kohle", brush: 7, param: 2 },
+      { id: "hq", label: "HQ Startplatz", brush: 8, param: 0 },
+      { id: "clear", label: "Objekt löschen", brush: 9, param: 0 },
+    ];
+    const toolButtons = tools
+      .map(
+        (t) => `<button class="s2-btn s2-btn-small ${editorBrush.brush === t.brush ? "s2-active" : ""}"
+          data-testid="editor-tool-${t.id}" data-brush="${t.brush}" data-param="${t.param}">${t.label}</button>`
+      )
+      .join("");
+    setBody(
+      win,
+      `<div class="s2-window-scroll" data-testid="editor-content">
+        <p class="s2-hint">Pinsel wählen und auf die Karte klicken. Höhen-Pinsel, Biom-Maler, Bäume, Granit, Tiere, Rohstoffe, HQ-Startplätze.</p>
+        <div class="s2-btn-grid">${toolButtons}</div>
+        <div class="s2-subpanel" data-testid="editor-validation">Noch nicht geprüft.</div>
+        <div class="s2-btn-row">
+          <button class="s2-btn" data-testid="editor-validate">Startplatz &amp; Rohstoffe prüfen</button>
+          <button class="s2-btn" data-testid="editor-export">.WLD exportieren</button>
+          <button class="s2-btn" data-testid="editor-import-btn">.WLD importieren…</button>
+          <input type="file" data-testid="editor-import-input" accept=".wld,application/octet-stream" hidden />
+          <button class="s2-btn" data-testid="editor-test-play">Testspielen</button>
+        </div>
+      </div>`
+    );
+    win.body.querySelectorAll<HTMLElement>("[data-brush]").forEach((bt) => {
+      bt.addEventListener("click", () => {
+        editorBrush = { brush: Number(bt.dataset.brush), param: Number(bt.dataset.param) };
+        win.refresh?.();
+      });
+    });
+    attachClick(win, '[data-testid="editor-validate"]', () => {
+      const v = dbg().editorValidate();
+      const box = win.body.querySelector<HTMLElement>('[data-testid="editor-validation"]')!;
+      box.textContent = v.valid
+        ? `Gültig: ${v.hq_count} HQs, ${v.buildable_tiles} bebaubare Kacheln, alle Rohstoffe vorhanden.`
+        : `Ungültig: ${v.errors.join("; ")}`;
+      box.dataset.valid = String(v.valid);
+    });
+    attachClick(win, '[data-testid="editor-export"]', () => {
+      const bytes = dbg().editorExportWld("Siedler2-Karte");
+      downloadBlob(bytes.slice().buffer as ArrayBuffer, "siedler2-karte.wld", "application/octet-stream");
+    });
+    const importInput = win.body.querySelector<HTMLInputElement>(
+      '[data-testid="editor-import-input"]'
+    )!;
+    attachClick(win, '[data-testid="editor-import-btn"]', () => importInput.click());
+    importInput.addEventListener("change", async () => {
+      const file = importInput.files?.[0];
+      if (!file) return;
+      const buf = await file.arrayBuffer();
+      dbg().editorImportWld(new Uint8Array(buf));
+      win.refresh?.();
+    });
+    attachClick(win, '[data-testid="editor-test-play"]', () => {
+      dbg().editorTestPlay();
+      closeWindow(win.id);
+    });
+  });
+  void win;
+}
+
 // ---------------- Initialization ----------------
 
 export function createClassicUi() {
@@ -1071,11 +1410,21 @@ export function createClassicUi() {
       statistik: openStatistik,
       minimap: openMinimap,
       postkasten: openPostkasten,
+      kampagnen: openKampagnen,
+      freies_spiel: openFreiesSpiel,
+      editor: openEditor,
     };
     toolbar.querySelectorAll<HTMLElement>("[data-open-window]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const key = btn.dataset.openWindow!;
         openers[key]?.();
+      });
+    });
+    toolbar.querySelectorAll<HTMLElement>('[data-action="splitscreen"]').forEach((btn) => {
+      btn.addEventListener("click", () => {
+        dbg().startSplitScreen();
+        btn.textContent = dbg().splitActive() ? "Splitscreen: An" : "Splitscreen";
+        window.dispatchEvent(new CustomEvent("s2-ui-refresh"));
       });
     });
   }
@@ -1087,6 +1436,10 @@ export function createClassicUi() {
       if (ev.button !== 0 || dragState) return;
       const dpr = canvas.width / Math.max(1, canvas.clientWidth);
       const picked = dbg().pickScreenNode(ev.offsetX * dpr, ev.offsetY * dpr);
+      if (windows.has("editor") && dbg().editorActive()) {
+        dbg().editorApplyBrush(picked[0], picked[1], editorBrush.brush, editorBrush.param);
+        return;
+      }
       openTileWindow(picked[0], picked[1]);
     });
     canvas.addEventListener("dblclick", (ev) => {
@@ -1171,6 +1524,9 @@ export function attachUiTestHelpers() {
         statistik: openStatistik,
         minimap: openMinimap,
         postkasten: openPostkasten,
+        kampagnen: openKampagnen,
+        freies_spiel: openFreiesSpiel,
+        editor: openEditor,
       };
       map[key]?.();
     },
