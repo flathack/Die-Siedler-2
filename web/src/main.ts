@@ -1179,6 +1179,7 @@ async function bootstrap(): Promise<void> {
   let lastParticleStepSec = 0;
 
   const renderNow = (alpha: number, timeSec: number, dtParticleSec = 0.033) => {
+    if (splitMode) syncViewport();
     renderer.uploadRoads(engine.road_vertices());
     const cam = engine.camera_state();
     const entities = engine.entity_instances(alpha);
