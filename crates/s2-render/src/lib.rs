@@ -196,6 +196,8 @@ pub fn build_terrain_mesh(world: &SimWorld) -> Vec<f32> {
     let mut shades = vec![1.0f32; total];
     let mut shadows = vec![1.0f32; total];
     let mut foams = vec![0.0f32; total];
+    let mut fogs = vec![1.0f32; total];
+    let fog_active = !world.outdoor.explored.is_empty();
     let mut avg_colors = vec![(0.3f32, 0.5f32, 0.2f32); total];
 
     for y in 0..h {
@@ -205,6 +207,11 @@ pub fn build_terrain_mesh(world: &SimWorld) -> Vec<f32> {
             shades[idx] = compute_gouraud_shade(world, n);
             shadows[idx] = compute_elevation_drop_shadow(world, n);
             foams[idx] = compute_shoreline_foam_factor(world, n);
+            fogs[idx] = if !fog_active || world.outdoor.is_explored(n) {
+                1.0
+            } else {
+                0.35
+            };
 
             // Average incident triangle biome colors for smooth organic biome transitions across edges!
             let nw = step_toroidal(n, HexDir::NorthWest, w, h);
@@ -282,7 +289,7 @@ pub fn build_terrain_mesh(world: &SimWorld) -> Vec<f32> {
                 b_up as u8 as f32,
                 w_up,
                 foams[idx_a],
-                1.0,
+                fogs[idx_a],
                 world_uv(pa),
                 0.0,
             );
@@ -295,7 +302,7 @@ pub fn build_terrain_mesh(world: &SimWorld) -> Vec<f32> {
                 b_up as u8 as f32,
                 w_up,
                 foams[idx_sw],
-                1.0,
+                fogs[idx_sw],
                 world_uv(psw),
                 1.0,
             );
@@ -308,7 +315,7 @@ pub fn build_terrain_mesh(world: &SimWorld) -> Vec<f32> {
                 b_up as u8 as f32,
                 w_up,
                 foams[idx_se],
-                1.0,
+                fogs[idx_se],
                 world_uv(pse),
                 2.0,
             );
@@ -342,7 +349,7 @@ pub fn build_terrain_mesh(world: &SimWorld) -> Vec<f32> {
                 b_dn as u8 as f32,
                 w_dn,
                 foams[idx_a],
-                1.0,
+                fogs[idx_a],
                 world_uv(pa),
                 0.0,
             );
@@ -355,7 +362,7 @@ pub fn build_terrain_mesh(world: &SimWorld) -> Vec<f32> {
                 b_dn as u8 as f32,
                 w_dn,
                 foams[idx_se],
-                1.0,
+                fogs[idx_se],
                 world_uv(pse),
                 1.0,
             );
@@ -368,7 +375,7 @@ pub fn build_terrain_mesh(world: &SimWorld) -> Vec<f32> {
                 b_dn as u8 as f32,
                 w_dn,
                 foams[idx_e],
-                1.0,
+                fogs[idx_e],
                 world_uv(pe),
                 2.0,
             );
@@ -687,6 +694,81 @@ pub fn build_entity_instances(world: &SimWorld, alpha: f32, show_building_sites:
             nation,
             b.player as f32,
             scale,
+        ]);
+        // Visible construction scaffold stages 1..=4 (kind = 13.0).
+        if !b.built {
+            let stage = b.scaffold_stage() as f32;
+            out.extend_from_slice(&[
+                pos.0,
+                pos.1,
+                13.0,
+                stage,
+                nation,
+                b.player as f32,
+                base_scale,
+            ]);
+        }
+    }
+
+    // Outdoor agents (kind = 12.0) with sub-tick alpha interpolation on 3D edges.
+    for agent in &world.outdoor.agents {
+        let p0 = node_world_pos(
+            agent.current.x,
+            agent.current.y,
+            world.heights[agent.current.index(w)],
+        );
+        let p1 = node_world_pos(
+            agent.next.x,
+            agent.next.y,
+            world.heights[agent.next.index(w)],
+        );
+        let t = agent.edge_progress(a);
+        let ix = p0.0 + (p1.0 - p0.0) * t;
+        let iy = p0.1 + (p1.1 - p0.1) * t;
+        out.extend_from_slice(&[
+            ix,
+            iy,
+            12.0,
+            agent.role as u8 as f32,
+            agent.dir as u8 as f32,
+            agent.player as f32,
+            0.9,
+        ]);
+    }
+
+    // Grain fields (kind = 14.0): variant = growth stage.
+    for field in &world.outdoor.fields {
+        let idx = field.node.index(w);
+        if field.node.x >= w || field.node.y >= h {
+            continue;
+        }
+        let pos = node_world_pos(field.node.x, field.node.y, world.heights[idx]);
+        out.extend_from_slice(&[
+            pos.0,
+            pos.1,
+            14.0,
+            field.stage as f32,
+            field.player as f32,
+            0.0,
+            1.0,
+        ]);
+    }
+
+    // Geologist resource signs (kind = 15.0): variant = resource, dir = size.
+    for sign in &world.outdoor.signs {
+        let idx = sign.node.index(w);
+        if sign.node.x >= w || sign.node.y >= h {
+            continue;
+        }
+        let pos = node_world_pos(sign.node.x, sign.node.y, world.heights[idx]);
+        out.extend_from_slice(&[
+            pos.0,
+            pos.1,
+            15.0,
+            sign.resource as u8 as f32,
+            sign.size as u8 as f32,
+            0.0,
+            1.0,
         ]);
     }
 

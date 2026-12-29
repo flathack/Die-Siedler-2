@@ -8,6 +8,7 @@ use crate::logistics::{
     LogisticsNetwork, WareDestination, build_road_auto, build_road_steps, demolish_flag,
     demolish_road, place_flag_entity, spawn_ware_at_flag, step_logistics_tick,
 };
+use crate::outdoor::{OutdoorState, step_outdoor_tick};
 use crate::rng::DeterministicRng;
 use crate::sites::{BuildingSite, recompute_all_sites};
 use crate::ware::{StorageItem, Tool};
@@ -144,6 +145,8 @@ pub struct SimWorld {
     pub logistics: LogisticsNetwork,
     #[serde(default)]
     pub economy: Economy,
+    #[serde(default)]
+    pub outdoor: OutdoorState,
 }
 
 impl SimWorld {
@@ -375,6 +378,7 @@ impl SimWorld {
             critters,
             logistics,
             economy: Economy::new(),
+            outdoor: OutdoorState::default(),
         };
         recompute_all_sites(&mut world, None);
         world
@@ -487,6 +491,7 @@ impl SimWorld {
             critters,
             logistics,
             economy: Economy::new(),
+            outdoor: OutdoorState::default(),
         };
         recompute_all_sites(&mut world, None);
         world
@@ -645,6 +650,11 @@ impl SimWorld {
         if !self.economy.is_empty() {
             self.economy.step(w, h);
         }
+
+        // 5. Optional outdoor settlers, fields, trees, signs and fog of war
+        if !self.outdoor.is_empty() {
+            step_outdoor_tick(self);
+        }
     }
 
     pub fn step_ticks(&mut self, count: u32) {
@@ -713,6 +723,10 @@ impl SimWorld {
         if !self.economy.is_empty() {
             h.write_u8(0xEC);
             self.economy.hash_into(&mut h);
+        }
+        if !self.outdoor.is_empty() {
+            h.write_u8(0xED);
+            self.outdoor.hash_into(&mut h);
         }
         h.finish()
     }

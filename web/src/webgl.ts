@@ -306,6 +306,18 @@ void main() {
   } else if (i_kind > 10.5 && i_kind < 11.5) {
     // Economy building sprite (variant = building kind, dir = nation)
     sizePx = vec2(78.0, 88.0) * i_scale;
+  } else if (i_kind > 11.5 && i_kind < 12.5) {
+    // Outdoor settler (variant = role, dir = 6-way facing)
+    sizePx = vec2(22.0, 34.0) * i_scale;
+  } else if (i_kind > 12.5 && i_kind < 13.5) {
+    // Construction scaffold stage 1..4
+    sizePx = vec2(58.0, 66.0) * i_scale;
+  } else if (i_kind > 13.5 && i_kind < 14.5) {
+    // Grain field tile
+    sizePx = vec2(38.0, 20.0) * i_scale;
+  } else if (i_kind > 14.5 && i_kind < 15.5) {
+    // Geologist resource sign
+    sizePx = vec2(22.0, 28.0) * i_scale;
   }
 
   float anchorShift = (i_kind > 5.5 && i_kind < 7.5) ? -0.15 : -0.85;
@@ -674,6 +686,129 @@ void main() {
     // Chimney
     if (abs(p.x - wallW * 0.55) < 0.09 && p.y > roofTop - 0.10 && p.y < roofTop + 0.22) {
       outColor = vec4(mix(wall, roof, 0.35), 1.0);
+      return;
+    }
+    discard;
+  }
+
+  if (v_kind > 11.5 && v_kind < 12.5) {
+    // Outdoor settler with role-specific hat/tunic and 6-way facing
+    float sway = sin(u_timeSec * 11.0 + v_variant * 1.7) * (v_variant > 0.5 && v_variant < 8.5 ? 0.07 : 0.02);
+    float stride = sin(u_timeSec * 13.0 + v_dir) * 0.10;
+    bool legs = (abs(p.x - 0.13 - stride) < 0.08 || abs(p.x + 0.13 + stride) < 0.08) && p.y > 0.42 && p.y < 0.88;
+    bool body = abs(p.x - sway) < 0.32 && p.y >= -0.28 && p.y <= 0.46;
+    vec2 headP = vec2(p.x - sway * 1.4, p.y + 0.52);
+    float head = length(headP * vec2(1.9, 1.9));
+    if (legs) {
+      outColor = vec4(0.36, 0.25, 0.16, 1.0);
+      return;
+    }
+    if (body) {
+      vec3 tunic;
+      if (v_variant < 0.5) tunic = vec3(0.80, 0.62, 0.24);       // Planierer
+      else if (v_variant < 1.5) tunic = vec3(0.72, 0.44, 0.20);  // Bauarbeiter
+      else if (v_variant < 2.5) tunic = vec3(0.24, 0.50, 0.24);  // Förster
+      else if (v_variant < 3.5) tunic = vec3(0.48, 0.30, 0.16);  // Holzfäller
+      else if (v_variant < 4.5) tunic = vec3(0.78, 0.68, 0.28);  // Bauer
+      else if (v_variant < 5.5) tunic = vec3(0.55, 0.55, 0.58);  // Steinmetz
+      else if (v_variant < 6.5) tunic = vec3(0.28, 0.48, 0.72);  // Fischer
+      else if (v_variant < 7.5) tunic = vec3(0.40, 0.46, 0.24);  // Jäger
+      else if (v_variant < 8.5) tunic = vec3(0.46, 0.36, 0.62);  // Geologe
+      else tunic = vec3(0.74, 0.30, 0.30);                        // Kundschafter
+      outColor = vec4(tunic * (1.0 - p.x * 0.18), 1.0);
+      return;
+    }
+    if (head < 0.54) {
+      vec3 hat = v_variant > 8.5 ? vec3(0.78, 0.22, 0.20)
+               : (v_variant > 7.5 ? vec3(0.32, 0.26, 0.44)
+               : (v_variant > 6.5 ? vec3(0.26, 0.38, 0.24) : vec3(0.68, 0.52, 0.34)));
+      if (headP.y < -0.20) {
+        outColor = vec4(hat, 1.0);
+        return;
+      }
+      outColor = vec4(0.93, 0.75, 0.58, 1.0);
+      return;
+    }
+    // Tool / work prop silhouette (axe, pickaxe, rod, bow) depending on role
+    if (v_variant > 2.5 && v_variant < 3.5 && abs(p.x - 0.42) < 0.07 && p.y > -0.50 && p.y < 0.28) {
+      outColor = vec4(0.76, 0.72, 0.68, 1.0);
+      return;
+    }
+    if (v_variant > 4.5 && v_variant < 5.5 && abs(p.x + 0.42) < 0.08 && p.y > -0.46 && p.y < 0.22) {
+      outColor = vec4(0.52, 0.52, 0.56, 1.0);
+      return;
+    }
+    if (v_variant > 5.5 && v_variant < 6.5 && abs(p.x + 0.40 - p.y * 0.4) < 0.05 && p.y > -0.72 && p.y < 0.1) {
+      outColor = vec4(0.62, 0.48, 0.26, 1.0);
+      return;
+    }
+    discard;
+  }
+
+  if (v_kind > 12.5 && v_kind < 13.5) {
+    // Four visible construction scaffold stages (v_variant 1..4)
+    float stage = v_variant;
+    vec3 wood = vec3(0.52, 0.36, 0.19);
+    bool poles = abs(abs(p.x) - 0.58) < 0.055 && p.y > -0.20 - stage * 0.14 && p.y < 0.82;
+    bool mid = abs(p.x) < 0.60 && abs(p.y - (0.78 - stage * 0.24)) < 0.055;
+    bool rafters = stage > 1.5 && p.y > -0.20 - stage * 0.14 && p.y < -0.10 - stage * 0.14 && abs(p.x) < 0.70;
+    bool planks = stage > 2.5 && p.y > -0.58 + (4.0 - stage) * 0.10 && p.y < -0.48 + (4.0 - stage) * 0.10 && abs(p.x) < 0.70;
+    if (poles || mid || rafters || planks) {
+      outColor = vec4(wood * (1.0 - p.y * 0.15), 1.0);
+      return;
+    }
+    if (stage > 3.5 && abs(p.x) < 0.72 && p.y > -0.28 && p.y < 0.12) {
+      outColor = vec4(0.82, 0.32, 0.22, 0.85);
+      return;
+    }
+    discard;
+  }
+
+  if (v_kind > 13.5 && v_kind < 14.5) {
+    // Grain field lifecycle: 0 Gesät, 1 Wachsend, 2 Reif, 3 Abgeerntet
+    if (abs(p.x) < 0.90 && abs(p.y) < 0.78) {
+      vec3 base = v_variant < 0.5 ? vec3(0.42, 0.30, 0.18)
+                : (v_variant < 1.5 ? vec3(0.34, 0.52, 0.22)
+                : (v_variant < 2.5 ? vec3(0.82, 0.68, 0.24) : vec3(0.56, 0.46, 0.28)));
+      float rows = step(0.5, fract(p.x * 8.0 + p.y * 2.0)) * 0.12;
+      if (v_variant > 0.5 && v_variant < 2.5) {
+        // vertical crop stalks
+        float stalk = step(0.62, fract(p.x * 9.0)) * 0.35 * (v_variant < 1.5 ? 0.7 : 1.0);
+        base += vec3(stalk * 0.7, stalk, 0.0);
+      }
+      outColor = vec4(base + rows, 1.0);
+      return;
+    }
+    discard;
+  }
+
+  if (v_kind > 14.5 && v_kind < 15.5) {
+    // Geologist resource sign: coal black, iron rust, gold yellow, granite white, water blue, empty grey.
+    if (abs(p.x) < 0.08 && p.y > -0.20 && p.y < 0.88) {
+      outColor = vec4(0.46, 0.32, 0.18, 1.0);
+      return;
+    }
+    if (abs(p.x) < 0.50 && p.y >= -0.72 && p.y <= -0.12) {
+      vec3 board = v_variant < 0.5 ? vec3(0.62, 0.62, 0.62)
+                 : (v_variant < 1.5 ? vec3(0.10, 0.10, 0.11)
+                 : (v_variant < 2.5 ? vec3(0.68, 0.36, 0.18)
+                 : (v_variant < 3.5 ? vec3(0.96, 0.78, 0.20)
+                 : (v_variant < 4.5 ? vec3(0.88, 0.88, 0.84) : vec3(0.24, 0.60, 0.92)))));
+      // Deposit size dots (dir: 0 empty, 1 small, 2 medium, 3 large)
+      if (v_dir > 0.5 && abs(p.y + 0.42) < 0.10) {
+        float dot = abs(length(vec2(p.x + 0.24, p.y + 0.42)) - 0.07);
+        float dot2 = abs(length(vec2(p.x, p.y + 0.42)) - 0.07);
+        float dot3 = abs(length(vec2(p.x - 0.24, p.y + 0.42)) - 0.07);
+        if (dot < 0.05 || (v_dir > 1.5 && dot2 < 0.05) || (v_dir > 2.5 && dot3 < 0.05)) {
+          outColor = vec4(0.08, 0.08, 0.08, 1.0);
+          return;
+        }
+      }
+      if (v_dir < 0.5 && abs(p.x) < 0.12 && abs(p.y + 0.42) < 0.02) {
+        outColor = vec4(0.20, 0.20, 0.20, 1.0);
+        return;
+      }
+      outColor = vec4(board, 1.0);
       return;
     }
     discard;

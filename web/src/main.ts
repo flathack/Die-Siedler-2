@@ -58,6 +58,63 @@ export interface EconomySummary {
   nations: NationEconomySummary[];
 }
 
+export interface OutdoorAgentSummary {
+  id: number;
+  player: number;
+  role: number;
+  role_name: string;
+  state: string;
+  dir: number;
+  current: [number, number];
+  next: [number, number];
+  goal: [number, number];
+  progress_permille: number;
+  speed_permille: number;
+  work_ticks: number;
+}
+
+export interface FieldSummary {
+  x: number;
+  y: number;
+  player: number;
+  stage: number;
+  stage_name: string;
+  ticks_in_stage: number;
+}
+
+export interface SignSummary {
+  x: number;
+  y: number;
+  resource: number;
+  resource_name: string;
+  size: number;
+  size_name: string;
+}
+
+export interface OutdoorSummary {
+  active: boolean;
+  agent_count: number;
+  agents: OutdoorAgentSummary[];
+  fields: FieldSummary[];
+  signs: SignSummary[];
+  falling_trees: number;
+  explored_tiles: number;
+  width: number;
+  height: number;
+  scaffolds: number[];
+  stats: {
+    trees_planted: number;
+    trees_felled: number;
+    fields_harvested: number;
+    granite_mined: number;
+    fish_caught: number;
+    wildlife_hunted: number;
+    signs_placed: number;
+    tiles_revealed: number;
+    sites_leveled: number;
+  };
+}
+
 export interface S2DebugApi {
   ready: boolean;
   rendererBackend: () => string;
@@ -104,6 +161,10 @@ export interface S2DebugApi {
     index: number,
     release: boolean
   ) => boolean;
+  startOutdoorDemo: () => number;
+  outdoorSummary: () => OutdoorSummary;
+  outdoorAgentPositions: (alpha: number) => number[];
+  entityInstances: (alpha: number) => Float32Array;
   sampleCanvasStats: () => CanvasSampleStats;
   buildSampleWld: (title: string, width: number, height: number) => Uint8Array;
   importLocalAssets: (
@@ -157,6 +218,7 @@ async function bootstrap(): Promise<void> {
   const hudCursor = document.getElementById("hud-cursor")!;
   const hudHash = document.getElementById("hud-hash")!;
   const hudEconomy = document.getElementById("hud-economy")!;
+  const hudOutdoor = document.getElementById("hud-outdoor")!;
 
   const syncHudText = () => {
     hudMapTitle.textContent = engine.map_title();
@@ -174,6 +236,9 @@ async function bootstrap(): Promise<void> {
     } else {
       hudEconomy.textContent = "Wirtschaft: Aus";
     }
+    const outdoorAgents = engine.outdoor_agent_count();
+    hudOutdoor.textContent =
+      outdoorAgents > 0 ? `Außen: ${outdoorAgents} Siedler` : "Außen: Aus";
   };
 
   const setBuildingSitesVisible = (visible: boolean) => {
@@ -492,6 +557,17 @@ async function bootstrap(): Promise<void> {
       index: number,
       release: boolean
     ) => engine.set_storage_release(buildingId, profession, index, release),
+    startOutdoorDemo: () => {
+      const count = engine.start_outdoor_demo();
+      renderer.uploadTerrain(engine.terrain_vertices());
+      renderNow(0, performance.now() * 0.001);
+      syncHudText();
+      return count;
+    },
+    outdoorSummary: () => JSON.parse(engine.outdoor_summary_json()) as OutdoorSummary,
+    outdoorAgentPositions: (alpha: number) =>
+      Array.from(engine.outdoor_agent_positions(alpha)),
+    entityInstances: (alpha: number) => engine.entity_instances(alpha),
     sampleCanvasStats: () => renderer.sampleCanvasStats(),
     buildSampleWld: (title: string, width: number, height: number) =>
       wasm_build_clean_wld_sample(title, width, height),
