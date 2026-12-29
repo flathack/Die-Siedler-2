@@ -571,7 +571,7 @@ export class WebGl2Renderer {
 
   constructor(private readonly canvas: HTMLCanvasElement) {
     const gl = canvas.getContext("webgl2", {
-      antialias: true,
+      antialias: false,
       alpha: false,
       preserveDrawingBuffer: true,
     });

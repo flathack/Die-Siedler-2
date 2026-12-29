@@ -551,6 +551,16 @@ export interface S2DebugApi {
   editorExportWld: (title: string) => Uint8Array;
   editorImportWld: (bytes: Uint8Array) => string;
   editorTestPlay: () => boolean;
+  startLargeBenchmarkDemo: (width: number, height: number) => number;
+  largeMapStats: () => {
+    width: number;
+    height: number;
+    visible_terrain_floats: number;
+    total_terrain_floats_approx: number;
+    visible_terrain_vertices: number;
+    visible_entities: number;
+    total_entities: number;
+  };
   sampleCanvasStats: () => CanvasSampleStats;
   buildSampleWld: (title: string, width: number, height: number) => Uint8Array;
   importLocalAssets: (
@@ -720,7 +730,7 @@ async function bootstrap(): Promise<void> {
     if (root) root.classList.toggle("split-screen", on);
     if (on && renderer2) {
       syncViewport();
-      renderer2.uploadTerrain(engine.terrain_vertices());
+      renderer2.uploadTerrain(engine.terrain_vertices_p2());
       renderer2.uploadRoads(engine.road_vertices());
     } else {
       syncViewport();
@@ -1177,26 +1187,76 @@ async function bootstrap(): Promise<void> {
   let accumulatorMs = 0;
   let lastFrameTime = performance.now();
   let lastParticleStepSec = 0;
+  let lastCulledTerrainKey = "";
+  let lastRoadKey = "";
 
   const renderNow = (alpha: number, timeSec: number, dtParticleSec = 0.033) => {
-    renderer.uploadRoads(engine.road_vertices());
+    const roadKey = `${engine.map_title()}_${engine.road_count()}_${engine.donkey_road_count()}_${engine.flag_count()}`;
+    if (roadKey !== lastRoadKey) {
+      renderer.uploadRoads(engine.road_vertices());
+      lastRoadKey = roadKey;
+    }
     const cam = engine.camera_state();
-    const entities = engine.entity_instances(alpha);
-    const emitters = engine.particle_emitters();
+    const largeMap = engine.map_width() > 128 || engine.map_height() > 128;
+    let emitters = engine.particle_emitters();
+    if (largeMap) {
+      const z = Math.max(0.25, cam[2]);
+      const hw = cam[3] / (2 * z) + 200;
+      const hh = cam[4] / (2 * z) + 200;
+      const culled: number[] = [];
+      for (let i = 0; i + 3 < emitters.length; i += 4) {
+        const ex = emitters[i];
+        const ey = emitters[i + 1];
+        if (Math.abs(ex - cam[0]) <= hw && Math.abs(ey - cam[1]) <= hh) {
+          culled.push(ex, ey, emitters[i + 2], emitters[i + 3]);
+        }
+      }
+      emitters = new Float32Array(culled);
+    }
     const particleBuf = particles.stepAndBuildBuffer(emitters, dtParticleSec);
     lastParticleStepSec = timeSec;
     void lastParticleStepSec;
+    if (largeMap && !splitMode) {
+      const camKey = `${Math.round(cam[0])}_${Math.round(cam[1])}_${cam[2].toFixed(3)}_${cam[3]}_${cam[4]}_${engine.map_width()}`;
+      if (camKey !== lastCulledTerrainKey) {
+        renderer.uploadTerrain(
+          engine.terrain_vertices_visible(cam[0], cam[1], cam[2], cam[3], cam[4])
+        );
+        lastCulledTerrainKey = camKey;
+      }
+      const entities = engine.entity_instances_visible(
+        alpha,
+        cam[0],
+        cam[1],
+        cam[2],
+        cam[3],
+        cam[4]
+      );
+      renderer.renderFrame(
+        cam[0],
+        cam[1],
+        cam[2],
+        cam[3],
+        cam[4],
+        entities,
+        timeSec,
+        particleBuf
+      );
+      return;
+    }
+    const entities = engine.entity_instances(alpha);
     renderer.renderFrame(cam[0], cam[1], cam[2], cam[3], cam[4], entities, timeSec, particleBuf);
     if (splitMode && renderer2) {
       renderer2.uploadRoads(engine.road_vertices());
       const cam2 = engine.camera_state2();
+      const entities2 = engine.entity_instances_p2(alpha);
       renderer2.renderFrame(
         cam2[0],
         cam2[1],
         cam2[2],
         cam2[3],
         cam2[4],
-        entities,
+        entities2,
         timeSec,
         particleBuf
       );
@@ -1577,6 +1637,9 @@ async function bootstrap(): Promise<void> {
       const count = engine.start_split_screen_demo();
       setSplitMode(true);
       renderer.uploadTerrain(engine.terrain_vertices());
+      if (renderer2) {
+        renderer2.uploadTerrain(engine.terrain_vertices_p2());
+      }
       renderNow(0, performance.now() * 0.001);
       syncHudText();
       return count;
@@ -1646,6 +1709,27 @@ async function bootstrap(): Promise<void> {
         syncHudText();
       }
       return ok;
+    },
+    startLargeBenchmarkDemo: (width: number, height: number) => {
+      const count = engine.start_large_benchmark_demo(width, height);
+      lastCulledTerrainKey = "";
+      renderNow(0, performance.now() * 0.001);
+      syncHudText();
+      return count;
+    },
+    largeMapStats: () => {
+      const cam = engine.camera_state();
+      return JSON.parse(
+        engine.large_map_stats_json(cam[0], cam[1], cam[2], cam[3], cam[4])
+      ) as {
+        width: number;
+        height: number;
+        visible_terrain_floats: number;
+        total_terrain_floats_approx: number;
+        visible_terrain_vertices: number;
+        visible_entities: number;
+        total_entities: number;
+      };
     },
   };
 

@@ -32,35 +32,30 @@ test.describe("Issue #62: Hex-Triangle Building Sites & Toggleable Overlay Symbo
     expect(canvasStatsWithSites.distinctBuckets).toBeGreaterThan(10);
 
     // Placing a flag dynamically enforces distance-2 flag spacing & updates building sites
-    const beforePlace = await page.evaluate(() => {
+    const result = await page.evaluate(() => {
       const api = window.__S2_DEBUG__!;
-      // Find a buildable node near HQ
       for (let y = 26; y <= 38; y++) {
         for (let x = 18; x <= 28; x++) {
           const site = api.nodeSite(x, y);
           if (site >= 3) {
-            return { x, y, site, flags: api.flagCount() };
+            const flagsBefore = api.flagCount();
+            const placedId = api.placeFlag(x, y);
+            return {
+              placedId,
+              flagsBefore,
+              flagsAfter: api.flagCount(),
+              selfSite: api.nodeSite(x, y),
+              eastSite: api.nodeSite(x + 1, y),
+            };
           }
         }
       }
       throw new Error("No buildable site found");
     });
 
-    await page.evaluate(({ x, y }) => {
-      window.__S2_DEBUG__!.placeFlag(x, y);
-    }, beforePlace);
-
-    const afterSite = await page.evaluate(({ x, y }) => {
-      const api = window.__S2_DEBUG__!;
-      return {
-        selfSite: api.nodeSite(x, y),
-        eastSite: api.nodeSite(x + 1, y),
-        flags: api.flagCount(),
-      };
-    }, beforePlace);
-
-    expect(afterSite.flags).toBe(beforePlace.flags + 1);
-    expect(afterSite.selfSite).toBe(0); // Occupied by flag
-    expect(afterSite.eastSite).toBe(0); // Immediate East neighbor cannot host an adjacent flag!
+    expect(result.placedId).toBeGreaterThan(0);
+    expect(result.flagsAfter).toBe(result.flagsBefore + 1);
+    expect(result.selfSite).toBe(0); // Occupied by flag
+    expect(result.eastSite).toBe(0); // Immediate East neighbor cannot host an adjacent flag!
   });
 });

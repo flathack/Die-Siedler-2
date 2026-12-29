@@ -272,11 +272,60 @@ pub fn biome_rgb(biome: BiomeKind) -> (f32, f32, f32) {
 /// Builds the complete 3D Gouraud-shaded Up/Down triangle mesh with smooth vertex biome blending,
 /// elevation drop-shadows, and shoreline surf factors for WebGL2/WebGPU rendering.
 pub fn build_terrain_mesh(world: &SimWorld) -> Vec<f32> {
+    build_terrain_mesh_internal(world, None, 0)
+}
+
+/// Builds only the terrain triangles overlapping the given world-space bounds
+/// (frustum culling for large 256x256 maps).
+pub fn build_terrain_mesh_visible(
+    world: &SimWorld,
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+) -> Vec<f32> {
+    build_terrain_mesh_internal(world, Some((min_x, min_y, max_x, max_y)), 0)
+}
+
+fn grid_window_for_bounds(
+    w: u16,
+    h: u16,
+    bounds: Option<(f32, f32, f32, f32)>,
+) -> (u16, u16, u16, u16) {
+    if let Some((min_x, min_y, max_x, max_y)) = bounds {
+        let pad = 32.0;
+        let x0 = (((min_x - pad) / TILE_WIDTH).floor() as i32 - 1).clamp(0, w as i32 - 1) as u16;
+        let x1 = (((max_x + pad) / TILE_WIDTH).ceil() as i32 + 1).clamp(0, w as i32 - 1) as u16;
+        let y0 = (((min_y - pad) / TILE_HEIGHT).floor() as i32 - 1).clamp(0, h as i32 - 1) as u16;
+        let y1 = (((max_y + pad + 26.0 * ELEVATION_PX) / TILE_HEIGHT).ceil() as i32 + 1)
+            .clamp(0, h as i32 - 1) as u16;
+        (x0, x1, y0, y1)
+    } else {
+        (0, w.saturating_sub(1), 0, h.saturating_sub(1))
+    }
+}
+
+/// Builds the complete 3D Gouraud-shaded Up/Down triangle mesh for `viewer_player` (`0` = Player 1, `1` = Splitscreen Player 2).
+pub fn build_terrain_mesh_for_player(world: &SimWorld, viewer_player: u8) -> Vec<f32> {
+    build_terrain_mesh_internal(world, None, viewer_player)
+}
+
+fn build_terrain_mesh_internal(
+    world: &SimWorld,
+    bounds: Option<(f32, f32, f32, f32)>,
+    viewer_player: u8,
+) -> Vec<f32> {
     let w = world.width;
     let h = world.height;
     if w < 2 || h < 2 {
         return Vec::new();
     }
+
+    let (x0, x1, y0, y1) = grid_window_for_bounds(w, h, bounds);
+    let vx0 = x0.saturating_sub(1);
+    let vx1 = (x1 + 1).min(w - 1);
+    let vy0 = y0.saturating_sub(1);
+    let vy1 = (y1 + 1).min(h - 1);
 
     let total = (w as usize) * (h as usize);
     let mut shades = vec![1.0f32; total];
@@ -287,12 +336,12 @@ pub fn build_terrain_mesh(world: &SimWorld) -> Vec<f32> {
     let mil_view = world
         .military
         .views
-        .first()
+        .get(viewer_player as usize)
         .filter(|v| v.levels.len() == total);
     let mut avg_colors = vec![(0.3f32, 0.5f32, 0.2f32); total];
 
-    for y in 0..h {
-        for x in 0..w {
+    for y in vy0..=vy1 {
+        for x in vx0..=vx1 {
             let n = HexNode::new(x, y);
             let idx = n.index(w);
             shades[idx] = compute_gouraud_shade(world, n);
@@ -333,11 +382,14 @@ pub fn build_terrain_mesh(world: &SimWorld) -> Vec<f32> {
         }
     }
 
-    let tri_pairs = ((w - 1) as usize) * ((h - 1) as usize);
-    let mut out = Vec::with_capacity(tri_pairs * 6 * TERRAIN_VERTEX_FLOATS);
+    let win_w = (x1.saturating_sub(x0) as usize) + 1;
+    let win_h = (y1.saturating_sub(y0) as usize) + 1;
+    let mut out = Vec::with_capacity(win_w * win_h * 6 * TERRAIN_VERTEX_FLOATS);
 
-    for y in 0..(h - 1) {
-        for x in 0..(w - 1) {
+    let y_end = y1.min(h - 2);
+    let x_end = x1.min(w - 2);
+    for y in y0..=y_end {
+        for x in x0..=x_end {
             if x == 0 && (y & 1) == 0 {
                 continue;
             }
@@ -355,6 +407,21 @@ pub fn build_terrain_mesh(world: &SimWorld) -> Vec<f32> {
             let psw = node_world_pos(sw.x, sw.y, world.heights[idx_sw]);
             let pse = node_world_pos(se.x, se.y, world.heights[idx_se]);
             let pe = node_world_pos(e.x, e.y, world.heights[idx_e]);
+
+            if let Some((min_x, min_y, max_x, max_y)) = bounds {
+                let pad = 150.0;
+                let min_px = pa.0.min(psw.0).min(pse.0).min(pe.0);
+                let max_px = pa.0.max(psw.0).max(pse.0).max(pe.0);
+                let min_py = pa.1.min(psw.1).min(pse.1).min(pe.1);
+                let max_py = pa.1.max(psw.1).max(pse.1).max(pe.1);
+                if max_px < min_x - pad
+                    || min_px > max_x + pad
+                    || max_py < min_y - pad
+                    || min_py > max_y + pad
+                {
+                    continue;
+                }
+            }
 
             // Up-pointing / RSU triangle: (A, SW, SE)
             let b_up = world.tri_up[idx_a];
@@ -753,16 +820,57 @@ pub fn build_entity_instances_with_props(
     show_building_sites: bool,
     props: &[ShowcaseProp],
 ) -> Vec<f32> {
+    build_entity_instances_culled(world, alpha, show_building_sites, props, None)
+}
+
+/// Builds sub-tick interpolated, Y-sorted HD sprite instances for a specific viewer player (e.g. Splitscreen Player 2).
+pub fn build_entity_instances_for_player(
+    world: &SimWorld,
+    viewer_player: u8,
+    alpha: f32,
+    show_building_sites: bool,
+) -> Vec<f32> {
+    build_entity_instances_culled_for_player(
+        world,
+        alpha,
+        show_building_sites,
+        &[],
+        None,
+        viewer_player,
+    )
+}
+
+/// Frustum-culled sprite instances for large maps (retains entities inside
+/// the camera bounds with generous padding).
+pub fn build_entity_instances_culled(
+    world: &SimWorld,
+    alpha: f32,
+    show_building_sites: bool,
+    props: &[ShowcaseProp],
+    bounds: Option<(f32, f32, f32, f32)>,
+) -> Vec<f32> {
+    build_entity_instances_culled_for_player(world, alpha, show_building_sites, props, bounds, 0)
+}
+
+pub fn build_entity_instances_culled_for_player(
+    world: &SimWorld,
+    alpha: f32,
+    show_building_sites: bool,
+    props: &[ShowcaseProp],
+    bounds: Option<(f32, f32, f32, f32)>,
+    viewer_player: u8,
+) -> Vec<f32> {
     let a = alpha.clamp(0.0, 1.0);
     let anim_tick = (world.tick as f32) + a;
     let global_frame4 = ((anim_tick * 0.35) as u8) & 3;
     let w = world.width;
     let h = world.height;
+    let (gx0, gx1, gy0, gy1) = grid_window_for_bounds(w, h, bounds);
     let mut sprites: Vec<DepthSortedSprite> = Vec::with_capacity(1280);
 
     if show_building_sites {
-        for y in 1..(h - 1) {
-            for x in 1..(w - 1) {
+        for y in gy0.max(1)..=gy1.min(h.saturating_sub(2)) {
+            for x in gx0.max(1)..=gx1.min(w.saturating_sub(2)) {
                 let idx = (y as usize) * (w as usize) + (x as usize);
                 if let Some(spec) = building_site_sprite(world.building_sites[idx]) {
                     let pos = node_world_pos(x, y, world.heights[idx]);
@@ -789,8 +897,8 @@ pub fn build_entity_instances_with_props(
         );
     }
 
-    for y in 0..h {
-        for x in 0..w {
+    for y in gy0..=gy1 {
+        for x in gx0..=gx1 {
             let idx = (y as usize) * (w as usize) + (x as usize);
             let pos = node_world_pos(x, y, world.heights[idx]);
 
@@ -902,10 +1010,10 @@ pub fn build_entity_instances_with_props(
         );
     }
 
-    let player0_view = world
+    let viewer_view = world
         .military
         .views
-        .first()
+        .get(viewer_player as usize)
         .filter(|v| v.levels.len() == (w as usize) * (h as usize));
 
     // Standalone HQ nodes when economy demo has not replaced HQs with Economy::buildings
@@ -929,8 +1037,8 @@ pub fn build_entity_instances_with_props(
             continue;
         }
         let idx = b.node.index(w);
-        if let Some(view) = player0_view
-            && b.player != 0
+        if let Some(view) = viewer_view
+            && b.player != viewer_player
             && view.levels[idx] != 2
         {
             continue;
@@ -960,9 +1068,9 @@ pub fn build_entity_instances_with_props(
     }
 
     // Fog-of-war frozen ghost buildings remembered in explored (halbschatten) areas (`owner_player <= -10.0`)
-    if let Some(view) = player0_view {
+    if let Some(view) = viewer_view {
         for mem in view.remembered.values() {
-            if mem.owner == 0 || mem.node.x >= w || mem.node.y >= h {
+            if mem.owner == viewer_player || mem.node.x >= w || mem.node.y >= h {
                 continue;
             }
             let idx = mem.node.index(w);
@@ -1292,6 +1400,19 @@ pub fn build_entity_instances_with_props(
             s.spec.uv_size,
             s.owner_player,
         ]);
+    }
+    if let Some((min_x, min_y, max_x, max_y)) = bounds {
+        let pad = 160.0;
+        let mut filtered = Vec::with_capacity(out.len());
+        let (chunks, _) = out.as_chunks::<ENTITY_INSTANCE_FLOATS>();
+        for chunk in chunks {
+            let x = chunk[0];
+            let y = chunk[1];
+            if x >= min_x - pad && x <= max_x + pad && y >= min_y - pad && y <= max_y + pad {
+                filtered.extend_from_slice(chunk);
+            }
+        }
+        return filtered;
     }
     out
 }
