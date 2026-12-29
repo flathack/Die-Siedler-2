@@ -551,6 +551,16 @@ export interface S2DebugApi {
   editorExportWld: (title: string) => Uint8Array;
   editorImportWld: (bytes: Uint8Array) => string;
   editorTestPlay: () => boolean;
+  startLargeBenchmarkDemo: (width: number, height: number) => number;
+  largeMapStats: () => {
+    width: number;
+    height: number;
+    visible_terrain_floats: number;
+    total_terrain_floats_approx: number;
+    visible_terrain_vertices: number;
+    visible_entities: number;
+    total_entities: number;
+  };
   sampleCanvasStats: () => CanvasSampleStats;
   buildSampleWld: (title: string, width: number, height: number) => Uint8Array;
   importLocalAssets: (
@@ -1182,11 +1192,36 @@ async function bootstrap(): Promise<void> {
     if (splitMode) syncViewport();
     renderer.uploadRoads(engine.road_vertices());
     const cam = engine.camera_state();
-    const entities = engine.entity_instances(alpha);
     const emitters = engine.particle_emitters();
     const particleBuf = particles.stepAndBuildBuffer(emitters, dtParticleSec);
     lastParticleStepSec = timeSec;
     void lastParticleStepSec;
+    const largeMap = engine.map_width() > 128 || engine.map_height() > 128;
+    if (largeMap && !splitMode) {
+      renderer.uploadTerrain(
+        engine.terrain_vertices_visible(cam[0], cam[1], cam[2], cam[3], cam[4])
+      );
+      const entities = engine.entity_instances_visible(
+        alpha,
+        cam[0],
+        cam[1],
+        cam[2],
+        cam[3],
+        cam[4]
+      );
+      renderer.renderFrame(
+        cam[0],
+        cam[1],
+        cam[2],
+        cam[3],
+        cam[4],
+        entities,
+        timeSec,
+        particleBuf
+      );
+      return;
+    }
+    const entities = engine.entity_instances(alpha);
     renderer.renderFrame(cam[0], cam[1], cam[2], cam[3], cam[4], entities, timeSec, particleBuf);
     if (splitMode && renderer2) {
       renderer2.uploadRoads(engine.road_vertices());
@@ -1647,6 +1682,27 @@ async function bootstrap(): Promise<void> {
         syncHudText();
       }
       return ok;
+    },
+    startLargeBenchmarkDemo: (width: number, height: number) => {
+      const count = engine.start_large_benchmark_demo(width, height);
+      renderer.uploadTerrain(engine.terrain_vertices());
+      renderNow(0, performance.now() * 0.001);
+      syncHudText();
+      return count;
+    },
+    largeMapStats: () => {
+      const cam = engine.camera_state();
+      return JSON.parse(
+        engine.large_map_stats_json(cam[0], cam[1], cam[2], cam[3], cam[4])
+      ) as {
+        width: number;
+        height: number;
+        visible_terrain_floats: number;
+        total_terrain_floats_approx: number;
+        visible_terrain_vertices: number;
+        visible_entities: number;
+        total_entities: number;
+      };
     },
   };
 

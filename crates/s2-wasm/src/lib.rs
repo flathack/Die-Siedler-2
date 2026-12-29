@@ -14,9 +14,9 @@ use s2_render::atlas::{
     RenderSoldierRank,
 };
 use s2_render::{
-    Camera2D, ShowcaseProp, ShowcasePropKind, build_entity_instances_with_props,
-    build_particle_emitters, build_road_mesh, build_terrain_mesh, node_world_pos,
-    pick_terrain_exact,
+    Camera2D, ShowcaseProp, ShowcasePropKind, build_entity_instances_culled,
+    build_entity_instances_with_props, build_particle_emitters, build_road_mesh,
+    build_terrain_mesh, build_terrain_mesh_visible, node_world_pos, pick_terrain_exact,
 };
 use s2_sim::{
     BiomeKind, BuildingKind, BuildingSite, CampaignKind, CampaignProgress, Economy, EditorBrush,
@@ -2393,6 +2393,104 @@ impl WasmGameEngine {
         true
     }
 
+    /// Loads a large 256x256 benchmark settlement world.
+    pub fn start_large_benchmark_demo(&mut self, width: u16, height: u16) -> u32 {
+        let w = width.clamp(32, 256);
+        let h = height.clamp(32, 256);
+        self.world = SimWorld::generate_standalone_island(w, h, 0x004C_4152_4745);
+        self.world.economy = Economy::build_demo_for_all_nations(w, h);
+        self.ai_settlement_enabled = false;
+        self.split_mode = false;
+        self.editor_mode = false;
+        self.map_title = format!("Benchmark {w}×{h}");
+        let idx = HexNode::new(w / 2, h / 2).index(w);
+        let (wx, wy) = node_world_pos(w / 2, h / 2, self.world.heights[idx]);
+        self.camera.center_x = wx;
+        self.camera.center_y = wy;
+        self.terrain_dirty = true;
+        self.cached_terrain = build_terrain_mesh_visible(
+            &self.world,
+            wx - 1200.0,
+            wy - 800.0,
+            wx + 1200.0,
+            wy + 800.0,
+        );
+        self.world.economy.buildings.len() as u32
+    }
+
+    /// View-frustum culled terrain mesh for large maps.
+    pub fn terrain_vertices_visible(
+        &self,
+        center_x: f32,
+        center_y: f32,
+        zoom: f32,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> Float32Array {
+        let (min_x, min_y, max_x, max_y) =
+            view_bounds(center_x, center_y, zoom, viewport_w, viewport_h);
+        let verts = build_terrain_mesh_visible(&self.world, min_x, min_y, max_x, max_y);
+        Float32Array::from(verts.as_slice())
+    }
+
+    /// View-frustum culled sprite instances for large maps.
+    pub fn entity_instances_visible(
+        &self,
+        alpha: f32,
+        center_x: f32,
+        center_y: f32,
+        zoom: f32,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> Float32Array {
+        let (min_x, min_y, max_x, max_y) =
+            view_bounds(center_x, center_y, zoom, viewport_w, viewport_h);
+        let instances = build_entity_instances_culled(
+            &self.world,
+            alpha,
+            self.show_sites,
+            &[],
+            Some((min_x, min_y, max_x, max_y)),
+        );
+        Float32Array::from(instances.as_slice())
+    }
+
+    pub fn large_map_stats_json(
+        &self,
+        center_x: f32,
+        center_y: f32,
+        zoom: f32,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> String {
+        let w = self.world.width as usize;
+        let h = self.world.height as usize;
+        let (min_x, min_y, max_x, max_y) =
+            view_bounds(center_x, center_y, zoom, viewport_w, viewport_h);
+        let visible = build_terrain_mesh_visible(&self.world, min_x, min_y, max_x, max_y);
+        let full_est = (w.saturating_sub(1)) * (h.saturating_sub(1)) * 6 * 14;
+        let vis_entities = build_entity_instances_culled(
+            &self.world,
+            0.0,
+            self.show_sites,
+            &[],
+            Some((min_x, min_y, max_x, max_y)),
+        );
+        let all_entities =
+            build_entity_instances_culled(&self.world, 0.0, self.show_sites, &[], None);
+        serde_json::json!({
+            "width": self.world.width,
+            "height": self.world.height,
+            "visible_terrain_floats": visible.len(),
+            "total_terrain_floats_approx": full_est,
+            "visible_terrain_vertices": visible.len() / 14,
+            "visible_entities": vis_entities.len() / 10,
+            "total_entities": all_entities.len() / 10,
+            "visible_surface_area": (max_x - min_x) * (max_y - min_y),
+        })
+        .to_string()
+    }
+
     pub fn economy_summary_json(&self) -> String {
         let eco = &self.world.economy;
         let mut nations = Vec::with_capacity(eco.players.len());
@@ -3046,5 +3144,23 @@ fn building_site_ok(world: &SimWorld, node: HexNode) -> bool {
     matches!(
         world.building_sites[idx],
         BuildingSite::Hut | BuildingSite::House | BuildingSite::Castle | BuildingSite::Harbor
+    )
+}
+
+fn view_bounds(
+    center_x: f32,
+    center_y: f32,
+    zoom: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> (f32, f32, f32, f32) {
+    let z = zoom.max(0.25);
+    let half_w = viewport_w.max(1.0) / (2.0 * z) + 160.0;
+    let half_h = viewport_h.max(1.0) / (2.0 * z) + 160.0;
+    (
+        center_x - half_w,
+        center_y - half_h,
+        center_x + half_w,
+        center_y + half_h,
     )
 }

@@ -48,3 +48,39 @@ cargo test --workspace
 # Playwright E2E-Tests in Chromium & Firefox
 npm --prefix web test
 ```
+
+## 5. Spielmodi, Steuerung & Features (Meilensteine M1–M7)
+
+Alle Systeme sind als deterministische Rust-Simulation (`crates/s2-sim`, `crates/s2-ai`) implementiert und über `wasm-bindgen` im Browser verfügbar:
+
+- **Wirtschaft & Logistik:** 4 Völker (Römer, Wikinger, Nubier, Asiaten) mit eigenen Architektur-IDs/Paletten, 32 Gebäudetypen (128 Architekturvarianten), vollständige Produktionsketten, 12 Werkzeuge mit Bestellmengen & Prioritätsbalken, Minen-Nahrungspräferenzen, automatische Berufsrekrutierung, HQ-/Lagerhaus-Sperren & Auslagern. Fahnen (8 Slots), Straßen/Wasserwege, Träger, Eselstraßen und reservierendes Routing laufen physisch getaktet.
+- **Außenwelt:** Sub-Tile-Bewegung mit 6 Blickrichtungen und `alpha`-Interpolation, Planierer, 4 Gerüststufen, Förster/Holzfäller mit Fallanimation, Getreidefelder, Wildtiere, Geologen mit Rohstoffschildern (Klein/Mittel/Groß/Leer) und Kundschafter mit Nebelaufdeckung.
+- **Militär & Seefahrt:** Grenzsteine & Gebietshoheit erst bei Besetzung, 3-Stufen-Nebel mit eingefrorenem Geister-Gebäudestand, 5 Ränge mit Goldmünzen-Beförderung & Goldzufuhr-Schalter, 4 Militär-Regler, 1v1-Fahnenduelle mit Eroberung/rauchender Ruine, Katapultbeschuss; Küstenhäfen, Werft (Ruderboote/Transportschiffe), automatischer Seehandel und vollständige Expeditionen bis zur Koloniegründung.
+- **KI, Modi & Editor:** Deterministische KI (`s2-ai`) baut komplette Siedlungen, entsendet Geologen, expandiert militärisch und greift an. Römer-Kampagne (10 Kapitel) & Weltkampagne (9 Missionen), Freies Spiel (2–7 Parteien, Völker/KI, Bündnisse, Siegbedingungen, Geschwindigkeit Pause–8x), Save/Load, Replay, 2-Spieler-Splitscreen mit unabhängigen Kameras/Viewports und In-Game-Karteneditor mit `.WLD`-Export/Import & Startvalidierung.
+- **UI:** Klassische verschiebbare/anheftbare Stein-/Holz-Fenster (Rechtsklick schließt, Pin verhindert Auto-Schließen), Kachel-Aktionsdialog + Doppelklick-Zentrierung, Gebäude-Inspektor (Produktivität, Puffer, Gold, Pause, Abriss, Lagerhaus-Sperren, Hafen-Expedition), Warenverteilung, Transportprioritäten, Werkzeugschmiede, Militär-Regler, Statistik mit 6 Zeitverlaufs-Graphen, Minimap mit Ebenenfiltern/Kamerarahmen, Postkasten mit „Gehe zu Ort“ und Live-Lupe. Tastenkürzel: `W` Warenverteilung, `T` Transport, `Z` Werkzeuge, `M` Militär, `G` Statistik, `N` Minimap, `P` Postkasten, `Esc` schließt das oberste Fenster.
+
+## 6. Performance & Determinismus-Audit
+
+- **256×256-Karten:** Terrain und Sprites werden über `build_terrain_mesh_visible` / `build_entity_instances_culled` frustum-geschnitten; im Benchmark werden > 92 % der Dreiecke und nicht-sichtbaren Sprites verworfen.
+- **Gepinnte Golden-Hashes (identisch auf `x86_64` und `wasm32-unknown-unknown`):**
+  - 10.000-Tick-Weltszenario: `0x8A7C_8726_6872_3460`
+  - Deterministisches KI-Szenario (18.000 Ticks): `0xB843_F4A5_B773_09DD`
+- **Zero-Leak-Hygiene:** `./scripts/hygiene-check.sh --self-test && ./scripts/hygiene-check.sh` prüft Arbeitsverzeichnis, Git-Index, gesamte Git-Historie und `web/dist/`.
+
+## 7. Playwright-Abnahmematrix (Chromium & Firefox)
+
+| Spec | Geprüfte Systeme |
+| --- | --- |
+| `foundation.spec.ts` | HD-Boot, WebGL2-Rendering, 10k-Determinismus |
+| `building-sites.spec.ts` | Hex-Dreiecks-Bauplätze & Overlay-Symbole |
+| `formats-import.spec.ts` | Lokaler IndexedDB-Import & WLD/WASM-Dekodierung |
+| `terrain-hd-xbrz.spec.ts` | 3D-Gouraud-Terrain, HD-Biome, xBRZ-Modus |
+| `roads-logistics.spec.ts` | 8-Slot-Fahnen, Straßen, Träger, Eselstraßen |
+| `economy.spec.ts` | 4 Völker, Gebäude, Produktionsketten, Logistik |
+| `outdoor-wuselfaktor.spec.ts` | Sub-Tile-`alpha`, Gerüste, Natur, Geologen, Nebel |
+| `military.spec.ts` | Grenzsteine, 3-Stufen-Nebel, Ränge, Duelle, Katapult |
+| `maritime.spec.ts` | Häfen, Schiffe, Seehandel, Expeditionen |
+| `ai.spec.ts` | KI-Aufbau, Expansion, Angriffe, KI-Hash |
+| `ui-windows.spec.ts` | Fenster, Inspektor, Statistiken/Graphen, Minimap, Postkasten-Lupe |
+| `modes-editor.spec.ts` | Kampagnen, Freies Spiel (7), Splitscreen, WLD-Editor |
+| `acceptance.spec.ts` | Gesamtabnahme, 256×256-Performance & Culling |
