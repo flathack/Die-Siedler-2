@@ -1,7 +1,21 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+function storedText(page: Page, key: string) {
+  return page.evaluate(path => new Promise<string | undefined>((resolve, reject) => {
+    const open = indexedDB.open("local-import-v1");
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const request = db.transaction("files").objectStore("files").get(path.toUpperCase());
+      request.onsuccess = () => resolve(request.result?.text());
+      request.onerror = () => reject(request.error);
+      db.close();
+    };
+  }), key);
+}
 
 test("Lokaler Import bleibt nach Reload erhalten und ersetzt atomar", async ({ page }) => {
   const dir = await mkdtemp(join(tmpdir(), "import-"));
@@ -19,11 +33,7 @@ test("Lokaler Import bleibt nach Reload erhalten und ersetzt atomar", async ({ p
     expect(requests).toEqual([]);
     await page.reload();
     await page.waitForFunction(() => !!document.querySelector("main")?.ondrop);
-    const read = (key: string) => page.evaluate(async path => {
-      const modulePath = "/src/local-import.ts";
-      const { readLocalFile } = await import(modulePath);
-      return (await readLocalFile(path))?.text();
-    }, key);
+    const read = (key: string) => storedText(page, key);
     expect(await read("maps/test.wld")).toBe("synthetisch");
     expect(await read("skip.exe")).toBeUndefined();
     requests.length = 0;
@@ -62,11 +72,7 @@ test("Directory Picker liest Unterordner ohne übergeordneten Pfad", async ({ pa
   await page.waitForFunction(() => !!document.querySelector("main")?.ondrop);
   await page.locator("[data-picker]").click();
   await expect(page.locator("output")).toContainText("4 Bytes");
-  expect(await page.evaluate(async () => {
-    const modulePath = "/src/local-import.ts";
-    const { readLocalFile } = await import(modulePath);
-    return (await readLocalFile("gfx/sample.lbm")).text();
-  })).toBe("test");
+  expect(await storedText(page, "gfx/sample.lbm")).toBe("test");
 });
 
 test("WASM dekodiert ByteRun1, Farbzyklus und CP437 lokal", async ({ page }) => {

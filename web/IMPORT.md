@@ -12,3 +12,9 @@ Die Vorschau liest LBM/BBM (PBM, ILBM, ByteRun1, CMAP und CRNG-Metadaten) und CP
 Der native Aufruf aus dem Repository-Stamm ist `cargo run --manifest-path crates/s2-formats/Cargo.toml --bin s2-inspect -- DATEI`. Pro erfolgreicher Datei wird eine JSON-Zeile ausgegeben.
 
 Für die synthetischen Browsertests im Verzeichnis `web` zuerst `npx playwright install chromium firefox` und dann `npx playwright test -c import.playwright.config.ts` ausführen. Die Tests bauen WASM selbst.
+
+## Produktionsbuild prüfen
+
+Die Playwright-Konfiguration baut die Seite mit Vite und testet den Inhalt von `web/dist`. Zum separaten Bauen im Verzeichnis `web` genügt `sh build-inspector.sh && node build-import.mjs`.
+
+Im Repository-Stamm prüft `python3 scripts/check-import.py` den Git-Index und den fertigen Build auf gesperrte Dateiendungen, bekannte Dateisignaturen und lokale Pfadmuster. Auch Binärdateien wie WASM werden durchsucht. Die Prüfung umfasst die vorgemerkten Git-Inhalte und erkennt keine beliebig umkodierten oder verschlüsselten Daten. `python3 scripts/test-import-check.py` überprüft die Erkennung in einem temporären Repository.
