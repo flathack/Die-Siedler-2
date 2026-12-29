@@ -198,6 +198,11 @@ pub fn build_terrain_mesh(world: &SimWorld) -> Vec<f32> {
     let mut foams = vec![0.0f32; total];
     let mut fogs = vec![1.0f32; total];
     let fog_active = !world.outdoor.explored.is_empty();
+    let mil_view = world
+        .military
+        .views
+        .first()
+        .filter(|v| v.levels.len() == total);
     let mut avg_colors = vec![(0.3f32, 0.5f32, 0.2f32); total];
 
     for y in 0..h {
@@ -207,7 +212,13 @@ pub fn build_terrain_mesh(world: &SimWorld) -> Vec<f32> {
             shades[idx] = compute_gouraud_shade(world, n);
             shadows[idx] = compute_elevation_drop_shadow(world, n);
             foams[idx] = compute_shoreline_foam_factor(world, n);
-            fogs[idx] = if !fog_active || world.outdoor.is_explored(n) {
+            fogs[idx] = if let Some(view) = mil_view {
+                match view.levels[idx] {
+                    2 => 1.0,
+                    1 => 0.45,
+                    _ => 0.08,
+                }
+            } else if !fog_active || world.outdoor.is_explored(n) {
                 1.0
             } else {
                 0.35
@@ -662,10 +673,21 @@ pub fn build_entity_instances(world: &SimWorld, alpha: f32, show_building_sites:
         }
     }
 
+    let player0_view = world
+        .military
+        .views
+        .first()
+        .filter(|v| v.levels.len() == (w as usize) * (h as usize));
     // Economy buildings (kind = 11.0): `variant` = building kind, `dir` = nation,
     // `owner` = player. Construction sites render smaller before completion.
     for b in &world.economy.buildings {
         let idx = b.node.index(w);
+        if let Some(view) = player0_view
+            && b.player != 0
+            && view.levels[idx] != 2
+        {
+            continue;
+        }
         if b.node.x >= w || b.node.y >= h {
             continue;
         }
@@ -770,6 +792,107 @@ pub fn build_entity_instances(world: &SimWorld, alpha: f32, show_building_sites:
             0.0,
             1.0,
         ]);
+    }
+
+    // Fog-of-war ghost buildings remembered in explored (halbschatten) areas (kind = 20.0).
+    if let Some(view) = player0_view {
+        for mem in view.remembered.values() {
+            if mem.owner == 0 || mem.node.x >= w || mem.node.y >= h {
+                continue;
+            }
+            let idx = mem.node.index(w);
+            if view.levels[idx] != 1 {
+                continue;
+            }
+            let pos = node_world_pos(mem.node.x, mem.node.y, world.heights[idx]);
+            let nation = world
+                .economy
+                .player(mem.owner)
+                .map(|p| p.nation as u8 as f32)
+                .unwrap_or(0.0);
+            out.extend_from_slice(&[
+                pos.0,
+                pos.1,
+                20.0,
+                mem.kind as u8 as f32,
+                nation,
+                mem.owner as f32,
+                0.85,
+            ]);
+        }
+    }
+
+    // Visible border stones (kind = 16.0) along territory borders.
+    for y in 0..h {
+        for x in 0..w {
+            let node = HexNode::new(x, y);
+            let idx = node.index(w);
+            if !world.border_stones[idx] {
+                continue;
+            }
+            let Some(owner) = world.territory_owner.get(idx).copied().flatten() else {
+                continue;
+            };
+            let pos = node_world_pos(x, y, world.heights[idx]);
+            out.extend_from_slice(&[
+                pos.0,
+                pos.1,
+                16.0,
+                (owner + 1) as f32,
+                0.0,
+                owner as f32,
+                0.9,
+            ]);
+        }
+    }
+
+    // Smoking ruins (kind = 17.0).
+    for ruin in &world.military.ruins {
+        if ruin.node.x >= w || ruin.node.y >= h {
+            continue;
+        }
+        let idx = ruin.node.index(w);
+        let pos = node_world_pos(ruin.node.x, ruin.node.y, world.heights[idx]);
+        let hq = if ruin.was_headquarters { 1.0 } else { 0.0 };
+        out.extend_from_slice(&[
+            pos.0,
+            pos.1,
+            17.0,
+            hq,
+            ruin.former_owner as f32,
+            ruin.former_owner as f32,
+            1.0,
+        ]);
+    }
+
+    // Active duels at the target flag (kind = 18.0): variant = attacker, dir = defender.
+    for duel in &world.military.duels {
+        if duel.resolved || duel.flag_node.x >= w || duel.flag_node.y >= h {
+            continue;
+        }
+        let idx = duel.flag_node.index(w);
+        let pos = node_world_pos(duel.flag_node.x, duel.flag_node.y, world.heights[idx]);
+        out.extend_from_slice(&[
+            pos.0,
+            pos.1,
+            18.0,
+            duel.attacker as f32,
+            duel.defender as f32,
+            0.0,
+            1.0,
+        ]);
+    }
+
+    // Ballistic catapult projectiles (kind = 19.0) with sub-tick interpolation.
+    for shot in &world.military.shots {
+        let p0 = node_world_pos(shot.from.x, shot.from.y, world.heights[shot.from.index(w)]);
+        let p1 = node_world_pos(shot.to.x, shot.to.y, world.heights[shot.to.index(w)]);
+        let elapsed = (shot.total_ticks.saturating_sub(shot.ticks_left)) as f32 + a;
+        let t = (elapsed / shot.total_ticks.max(1) as f32).clamp(0.0, 1.0);
+        let ix = p0.0 + (p1.0 - p0.0) * t;
+        let arc = (t * std::f32::consts::PI).sin() * 42.0;
+        let iy = p0.1 + (p1.1 - p0.1) * t - arc;
+        out.extend_from_slice(&[ix, iy, 19.0, shot.owner as f32, 0.0, shot.owner as f32, 1.0]);
     }
 
     out

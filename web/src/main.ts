@@ -115,6 +115,78 @@ export interface OutdoorSummary {
   };
 }
 
+export interface MilitaryBuildingSummary {
+  id: number;
+  player: number;
+  kind: number;
+  kind_name: string;
+  x: number;
+  y: number;
+  soldiers: number;
+  garrison: number[];
+  gold_supply: boolean;
+  is_catapult: boolean;
+  ammo: number;
+}
+
+export interface DuelSummary {
+  id: number;
+  attacker: number;
+  defender: number;
+  target_building: number;
+  attacker_pool: number[];
+  defender_pool: number[];
+  exchanges: number;
+  resolved: boolean;
+  outcome: string;
+}
+
+export interface ShotSummary {
+  id: number;
+  owner: number;
+  target_building: number;
+  ticks_left: number;
+  total_ticks: number;
+  will_hit: boolean;
+}
+
+export interface RuinSummary {
+  x: number;
+  y: number;
+  former_owner: number;
+  was_headquarters: boolean;
+  smoke_ticks_left: number;
+}
+
+export interface MilitarySummary {
+  active: boolean;
+  border_stones: number;
+  unknown_tiles: number;
+  explored_tiles: number;
+  active_tiles: number;
+  ghost_buildings: number;
+  sliders: Array<{
+    defense_ratio: number;
+    attack_strength: number;
+    occupation_inland: number;
+    occupation_border_front: number;
+  }>;
+  buildings: MilitaryBuildingSummary[];
+  duels: DuelSummary[];
+  shots: ShotSummary[];
+  ruins: RuinSummary[];
+  defeated: boolean[];
+  promotions: number;
+  duels_started: number;
+  duels_resolved: number;
+  buildings_captured: number;
+  buildings_razed: number;
+  catapult_shots: number;
+  catapult_hits: number;
+  catapult_misses: number;
+  tick: number;
+}
+
 export interface S2DebugApi {
   ready: boolean;
   rendererBackend: () => string;
@@ -165,6 +237,15 @@ export interface S2DebugApi {
   outdoorSummary: () => OutdoorSummary;
   outdoorAgentPositions: (alpha: number) => number[];
   entityInstances: (alpha: number) => Float32Array;
+  startMilitaryDemo: () => number;
+  militarySummary: () => MilitarySummary;
+  setGoldSupply: (buildingId: number, enabled: boolean) => boolean;
+  setMilitarySliders: (player: number, slot: number, value: number) => boolean;
+  launchAttack: (player: number, targetBuildingId: number) => boolean;
+  fireCatapult: (catapultId: number, targetBuildingId: number) => boolean;
+  loadCatapultAmmo: (buildingId: number, count: number) => boolean;
+  borderStoneAt: (x: number, y: number) => boolean;
+  visibilityLevelAt: (player: number, x: number, y: number) => number;
   sampleCanvasStats: () => CanvasSampleStats;
   buildSampleWld: (title: string, width: number, height: number) => Uint8Array;
   importLocalAssets: (
@@ -219,6 +300,7 @@ async function bootstrap(): Promise<void> {
   const hudHash = document.getElementById("hud-hash")!;
   const hudEconomy = document.getElementById("hud-economy")!;
   const hudOutdoor = document.getElementById("hud-outdoor")!;
+  const hudMilitary = document.getElementById("hud-military")!;
 
   const syncHudText = () => {
     hudMapTitle.textContent = engine.map_title();
@@ -239,6 +321,9 @@ async function bootstrap(): Promise<void> {
     const outdoorAgents = engine.outdoor_agent_count();
     hudOutdoor.textContent =
       outdoorAgents > 0 ? `Außen: ${outdoorAgents} Siedler` : "Außen: Aus";
+    hudMilitary.textContent = engine.military_active()
+      ? `Militär: ${engine.military_border_stone_count()} Grenzsteine`
+      : "Militär: Aus";
   };
 
   const setBuildingSitesVisible = (visible: boolean) => {
@@ -568,6 +653,27 @@ async function bootstrap(): Promise<void> {
     outdoorAgentPositions: (alpha: number) =>
       Array.from(engine.outdoor_agent_positions(alpha)),
     entityInstances: (alpha: number) => engine.entity_instances(alpha),
+    startMilitaryDemo: () => {
+      const count = engine.start_military_demo();
+      renderer.uploadTerrain(engine.terrain_vertices());
+      renderNow(0, performance.now() * 0.001);
+      syncHudText();
+      return count;
+    },
+    militarySummary: () => JSON.parse(engine.military_summary_json()) as MilitarySummary,
+    setGoldSupply: (buildingId: number, enabled: boolean) =>
+      engine.set_gold_supply(buildingId, enabled),
+    setMilitarySliders: (player: number, slot: number, value: number) =>
+      engine.set_military_sliders(player, slot, value),
+    launchAttack: (player: number, targetBuildingId: number) =>
+      engine.launch_attack_cmd(player, targetBuildingId),
+    fireCatapult: (catapultId: number, targetBuildingId: number) =>
+      engine.fire_catapult_cmd(catapultId, targetBuildingId),
+    loadCatapultAmmo: (buildingId: number, count: number) =>
+      engine.load_catapult_ammo_cmd(buildingId, count),
+    borderStoneAt: (x: number, y: number) => engine.border_stone_at(x, y),
+    visibilityLevelAt: (player: number, x: number, y: number) =>
+      engine.visibility_level_at(player, x, y),
     sampleCanvasStats: () => renderer.sampleCanvasStats(),
     buildSampleWld: (title: string, width: number, height: number) =>
       wasm_build_clean_wld_sample(title, width, height),

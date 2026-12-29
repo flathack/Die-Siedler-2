@@ -11,10 +11,11 @@ use s2_render::{
     pick_terrain_exact,
 };
 use s2_sim::{
-    BuildingKind, BuildingSite, Economy, GOLDEN_10K_STATE_HASH, HexDir, HexNode, RoadKind,
-    SIM_TICK_MS, SimCommand, SimWorld, StorageItem, Tool, Ware, WareDestination, WareType,
-    build_road_auto, build_road_steps, demolish_road, place_flag_entity, populate_outdoor_demo,
-    run_10k_determinism_benchmark,
+    BuildingKind, BuildingSite, Economy, GOLDEN_10K_STATE_HASH, HexDir, HexNode, MilitaryState,
+    OutdoorRole, OutdoorState, RoadKind, SIM_TICK_MS, SimCommand, SimWorld, StorageItem, Tool,
+    Ware, WareDestination, WareType, build_road_auto, build_road_steps, demolish_road,
+    fire_catapult, launch_attack, place_flag_entity, populate_outdoor_demo,
+    run_10k_determinism_benchmark, step_military_tick, step_toroidal,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -120,6 +121,86 @@ struct OutdoorSummary {
     height: u16,
     scaffolds: Vec<u8>,
     stats: OutdoorStatsSummary,
+}
+
+#[derive(Serialize)]
+struct MilitaryBuildingSummary {
+    id: u32,
+    player: u8,
+    kind: u8,
+    kind_name: String,
+    x: u16,
+    y: u16,
+    soldiers: u8,
+    garrison: Vec<u8>,
+    gold_supply: bool,
+    is_catapult: bool,
+    ammo: u8,
+}
+
+#[derive(Serialize)]
+struct DuelSummary {
+    id: u32,
+    attacker: u8,
+    defender: u8,
+    target_building: u32,
+    attacker_pool: Vec<u8>,
+    defender_pool: Vec<u8>,
+    exchanges: u32,
+    resolved: bool,
+    outcome: String,
+}
+
+#[derive(Serialize)]
+struct ShotSummary {
+    id: u32,
+    owner: u8,
+    target_building: u32,
+    ticks_left: u32,
+    total_ticks: u32,
+    will_hit: bool,
+}
+
+#[derive(Serialize)]
+struct RuinSummary {
+    x: u16,
+    y: u16,
+    former_owner: u8,
+    was_headquarters: bool,
+    smoke_ticks_left: u32,
+}
+
+#[derive(Serialize)]
+struct SlidersSummary {
+    defense_ratio: u8,
+    attack_strength: u8,
+    occupation_inland: u8,
+    occupation_border_front: u8,
+}
+
+#[derive(Serialize)]
+struct MilitarySummary {
+    active: bool,
+    border_stones: u32,
+    unknown_tiles: u32,
+    explored_tiles: u32,
+    active_tiles: u32,
+    ghost_buildings: u32,
+    sliders: Vec<SlidersSummary>,
+    buildings: Vec<MilitaryBuildingSummary>,
+    duels: Vec<DuelSummary>,
+    shots: Vec<ShotSummary>,
+    ruins: Vec<RuinSummary>,
+    defeated: Vec<bool>,
+    promotions: u32,
+    duels_started: u32,
+    duels_resolved: u32,
+    buildings_captured: u32,
+    buildings_razed: u32,
+    catapult_shots: u32,
+    catapult_hits: u32,
+    catapult_misses: u32,
+    tick: u64,
 }
 
 #[wasm_bindgen]
@@ -567,6 +648,362 @@ impl WasmGameEngine {
             out.push(t);
         }
         Float32Array::from(out.as_slice())
+    }
+
+    /// Initializes the military demo (#66): garrisons, gold coins, border stones,
+    /// visibility probe (explored ghost), an enemy barracks in attack range and an
+    /// enemy outpost within catapult range.
+    pub fn start_military_demo(&mut self) -> u32 {
+        let w = self.world.width;
+        let h = self.world.height;
+        if self.world.economy.is_empty() {
+            self.world.economy = Economy::build_demo_for_all_nations(w, h);
+        }
+        let player_count = self.world.economy.players.len();
+        for p in 0..player_count {
+            if let Some(hq) = self.world.economy.first_storage(p as u8) {
+                self.world.economy.grant_ware(hq, Ware::GoldCoin, 10);
+            }
+        }
+        let mut p0_mil: Option<(u32, HexNode)> = None;
+        let mut p0_catapult: Option<(u32, HexNode)> = None;
+        for b in &mut self.world.economy.buildings {
+            if b.kind.is_military() {
+                if b.soldiers == 0 && b.garrison.is_empty() {
+                    b.add_soldier(1);
+                }
+                if b.player == 0 && p0_mil.is_none() {
+                    p0_mil = Some((b.id, b.node));
+                }
+            }
+            if b.kind == BuildingKind::Catapult && b.player == 0 && p0_catapult.is_none() {
+                b.ammo = 4;
+                p0_catapult = Some((b.id, b.node));
+            }
+        }
+        let base_node = HexNode::new(w / 4, h / 2);
+        let (mil_id, mil_node) = p0_mil.unwrap_or_else(|| {
+            let n = step_toroidal(base_node, HexDir::East, w, h);
+            let id = self
+                .world
+                .economy
+                .spawn_building(0, BuildingKind::Barracks, n, true, None);
+            if let Some(b) = self.world.economy.building_mut(id) {
+                b.set_garrison(vec![1]);
+            }
+            (id, n)
+        });
+        let (cat_id, cat_node) = p0_catapult.unwrap_or_else(|| {
+            let n = step_toroidal(base_node, HexDir::West, w, h);
+            let id = self
+                .world
+                .economy
+                .spawn_building(0, BuildingKind::Catapult, n, true, None);
+            if let Some(b) = self.world.economy.building_mut(id) {
+                b.ammo = 4;
+            }
+            (id, n)
+        });
+        let _ = (mil_id, cat_id);
+
+        // Enemy barracks ~2 edges from player 0's military building (duel target).
+        let mut enemy_barracks_node = step_toroidal(mil_node, HexDir::East, w, h);
+        for ring in 2..=4i32 {
+            let mut found = None;
+            for dir in HexDir::ALL {
+                let mut n = mil_node;
+                for _ in 0..ring {
+                    n = step_toroidal(n, dir, w, h);
+                }
+                if !self.world.economy.has_building_at(n) {
+                    found = Some(n);
+                    break;
+                }
+            }
+            if let Some(n) = found {
+                enemy_barracks_node = n;
+                break;
+            }
+        }
+        let enemy_barracks = self.world.economy.spawn_building(
+            1,
+            BuildingKind::Barracks,
+            enemy_barracks_node,
+            true,
+            None,
+        );
+        if let Some(b) = self.world.economy.building_mut(enemy_barracks) {
+            b.set_garrison(vec![0]);
+        }
+
+        // Enemy outpost within catapult range but outside player 0 vision.
+        let mut p0_nodes: Vec<HexNode> = self
+            .world
+            .economy
+            .buildings
+            .iter()
+            .filter(|b| b.player == 0)
+            .map(|b| b.node)
+            .collect();
+        for &(pid, _, hq) in &self.world.hq_nodes {
+            if pid == 0 {
+                p0_nodes.push(hq);
+            }
+        }
+        let metric = |a: HexNode, b: HexNode, ww: u16, hh: u16| -> i32 {
+            let w2 = ww as i32 * 2;
+            let ax = a.x as i32 * 2 + (a.y as i32 & 1);
+            let bx = b.x as i32 * 2 + (b.y as i32 & 1);
+            let mut dx = bx - ax;
+            if dx > w2 / 2 {
+                dx -= w2;
+            } else if dx < -w2 / 2 {
+                dx += w2;
+            }
+            let mut dy = b.y as i32 - a.y as i32;
+            let hh_i = hh as i32;
+            if dy > hh_i / 2 {
+                dy -= hh_i;
+            } else if dy < -hh_i / 2 {
+                dy += hh_i;
+            }
+            dx.abs() + dy.abs() * 2
+        };
+        let mut outpost_node = None;
+        'scan: for ring in 5..=12i32 {
+            for dir_idx in 0..6usize {
+                let dir = HexDir::ALL[dir_idx];
+                let mut n = cat_node;
+                for _ in 0..ring {
+                    n = step_toroidal(n, dir, w, h);
+                }
+                if self.world.economy.has_building_at(n)
+                    || self.world.flags[n.index(w)]
+                    || self.world.granite[n.index(w)] > 0
+                {
+                    continue;
+                }
+                if metric(cat_node, n, w, h) > 22 {
+                    continue;
+                }
+                let far_from_p0 = p0_nodes.iter().all(|&pn| metric(pn, n, w, h) > 13);
+                if far_from_p0 {
+                    outpost_node = Some(n);
+                    break 'scan;
+                }
+            }
+        }
+        let outpost_node =
+            outpost_node.unwrap_or_else(|| step_toroidal(cat_node, HexDir::East, w, h));
+        let enemy_outpost = self.world.economy.spawn_building(
+            1,
+            BuildingKind::Watchtower,
+            outpost_node,
+            true,
+            None,
+        );
+        if let Some(b) = self.world.economy.building_mut(enemy_outpost) {
+            b.set_garrison(vec![0]);
+        }
+
+        self.world.military = MilitaryState::new_for_world(w, h);
+        let players = player_count.max(self.world.hq_nodes.len());
+        self.world.military.ensure_players(players, w, h);
+        // Temporary scout to reveal the outpost once, creating an explored ghost.
+        self.world.outdoor = OutdoorState::new_for_world(w, h);
+        self.world.outdoor.spawn_agent(
+            0,
+            OutdoorRole::Kundschafter,
+            outpost_node,
+            outpost_node,
+            w,
+            h,
+        );
+        self.world.military.ensure_players(players, w, h);
+        // Compute initial territory/visibility, then move the scout back to HQ.
+        step_military_tick(&mut self.world);
+        step_military_tick(&mut self.world);
+        if let Some(agent) = self.world.outdoor.agents.first_mut() {
+            agent.current = mil_node;
+            agent.next = mil_node;
+            agent.goal = mil_node;
+            agent.state = s2_sim::AgentState::Working;
+        }
+        step_military_tick(&mut self.world);
+        step_military_tick(&mut self.world);
+        self.terrain_dirty = true;
+        self.world.military.views.len() as u32
+    }
+
+    pub fn military_active(&self) -> bool {
+        !self.world.military.is_empty()
+    }
+
+    pub fn military_border_stone_count(&self) -> u32 {
+        self.world.border_stones.iter().filter(|&&b| b).count() as u32
+    }
+
+    pub fn border_stone_at(&self, x: u16, y: u16) -> bool {
+        if x < self.world.width && y < self.world.height {
+            self.world.border_stones[HexNode::new(x, y).index(self.world.width)]
+        } else {
+            false
+        }
+    }
+
+    pub fn visibility_level_at(&self, player: u8, x: u16, y: u16) -> u8 {
+        if x >= self.world.width || y >= self.world.height {
+            return 0;
+        }
+        self.world
+            .military
+            .visibility_level(player, HexNode::new(x, y)) as u8
+    }
+
+    pub fn set_gold_supply(&mut self, building_id: u32, enabled: bool) -> bool {
+        if let Some(b) = self.world.economy.building_mut(building_id) {
+            b.gold_supply = enabled;
+            return true;
+        }
+        false
+    }
+
+    pub fn set_military_sliders(&mut self, player: u8, slot: u8, value: u8) -> bool {
+        if let Some(s) = self.world.military.sliders.get_mut(player as usize) {
+            s.set_ratio(slot, value);
+            return true;
+        }
+        false
+    }
+
+    pub fn launch_attack_cmd(&mut self, attacker: u8, target_building_id: u32) -> bool {
+        launch_attack(&mut self.world, attacker, target_building_id).is_ok()
+    }
+
+    pub fn fire_catapult_cmd(&mut self, catapult_id: u32, target_building_id: u32) -> bool {
+        fire_catapult(&mut self.world, catapult_id, target_building_id).is_ok()
+    }
+
+    pub fn load_catapult_ammo_cmd(&mut self, building_id: u32, count: u8) -> bool {
+        self.world.economy.load_catapult_ammo(building_id, count)
+    }
+
+    pub fn military_summary_json(&self) -> String {
+        let m = &self.world.military;
+        let (unknown, explored, active) = m.fog_counts(0);
+        let ghost_buildings: u32 = m
+            .views
+            .first()
+            .map(|v| {
+                v.remembered
+                    .values()
+                    .filter(|b| {
+                        b.owner != 0
+                            && b.node.x < m.width
+                            && b.node.y < m.height
+                            && v.levels[b.node.index(m.width)] == 1
+                    })
+                    .count() as u32
+            })
+            .unwrap_or(0);
+        let sliders = m
+            .sliders
+            .iter()
+            .map(|s| SlidersSummary {
+                defense_ratio: s.defense_ratio,
+                attack_strength: s.attack_strength,
+                occupation_inland: s.occupation_inland,
+                occupation_border_front: s.occupation_border_front,
+            })
+            .collect();
+        let buildings = self
+            .world
+            .economy
+            .buildings
+            .iter()
+            .filter(|b| b.kind.is_military() || b.kind == BuildingKind::Catapult)
+            .map(|b| MilitaryBuildingSummary {
+                id: b.id,
+                player: b.player,
+                kind: b.kind as u8,
+                kind_name: b.kind.name_de().to_string(),
+                x: b.node.x,
+                y: b.node.y,
+                soldiers: b.soldiers,
+                garrison: b.garrison.clone(),
+                gold_supply: b.gold_supply,
+                is_catapult: b.kind == BuildingKind::Catapult,
+                ammo: b.ammo,
+            })
+            .collect();
+        let duels = m
+            .duels
+            .iter()
+            .map(|d| DuelSummary {
+                id: d.id,
+                attacker: d.attacker,
+                defender: d.defender,
+                target_building: d.target_building,
+                attacker_pool: d.attacker_pool.clone(),
+                defender_pool: d.defender_pool.clone(),
+                exchanges: d.exchanges,
+                resolved: d.resolved,
+                outcome: match d.outcome {
+                    Some(s2_sim::DuelOutcome::AttackerWonCapture) => "AttackerWonCapture",
+                    Some(s2_sim::DuelOutcome::AttackerWonRazed) => "AttackerWonRazed",
+                    Some(s2_sim::DuelOutcome::DefenderWon) => "DefenderWon",
+                    None => "None",
+                }
+                .to_string(),
+            })
+            .collect();
+        let shots = m
+            .shots
+            .iter()
+            .map(|s| ShotSummary {
+                id: s.id,
+                owner: s.owner,
+                target_building: s.target_building,
+                ticks_left: s.ticks_left,
+                total_ticks: s.total_ticks,
+                will_hit: s.will_hit,
+            })
+            .collect();
+        let ruins = m
+            .ruins
+            .iter()
+            .map(|r| RuinSummary {
+                x: r.node.x,
+                y: r.node.y,
+                former_owner: r.former_owner,
+                was_headquarters: r.was_headquarters,
+                smoke_ticks_left: r.smoke_ticks_left,
+            })
+            .collect();
+        let summary = MilitarySummary {
+            active: !m.is_empty(),
+            border_stones: self.world.border_stones.iter().filter(|&&b| b).count() as u32,
+            unknown_tiles: unknown,
+            explored_tiles: explored,
+            active_tiles: active,
+            ghost_buildings,
+            sliders,
+            buildings,
+            duels,
+            shots,
+            ruins,
+            defeated: m.defeated.clone(),
+            promotions: m.stats.promotions,
+            duels_started: m.stats.duels_started,
+            duels_resolved: m.stats.duels_resolved,
+            buildings_captured: m.stats.buildings_captured,
+            buildings_razed: m.stats.buildings_razed,
+            catapult_shots: m.stats.catapult_shots,
+            catapult_hits: m.stats.catapult_hits,
+            catapult_misses: m.stats.catapult_misses,
+            tick: self.world.tick,
+        };
+        serde_json::to_string(&summary).unwrap_or_else(|_| "{}".to_string())
     }
 
     pub fn economy_summary_json(&self) -> String {
