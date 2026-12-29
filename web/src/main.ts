@@ -1,9 +1,12 @@
 import { LocalAssetManifest, LocalGoldAssetStore } from "./asset-store";
+import { S2SoundEffect, SpatialAudioEngine, SpatialAudioEventLog } from "./audio";
 import { CycleRangeSpec } from "./hd-terrain-textures";
 import initWasm, {
   WasmGameEngine,
   wasm_build_clean_wld_sample,
   wasm_decode_iff_indexed_atlas,
+  wasm_decode_xmidi_json,
+  wasm_extract_sound_lst_pcm,
   wasm_golden_10k_hash_hex,
   wasm_inspect_asset_bytes,
   wasm_run_10k_determinism_benchmark_hex,
@@ -41,6 +44,20 @@ export interface S2DebugApi {
   zoomAtCursor: (screenX: number, screenY: number, factor: number) => Float32Array;
   pickScreenNode: (screenX: number, screenY: number) => Uint16Array;
   uploadOriginalLbm: (lbmBytes: Uint8Array) => boolean;
+  toggleAudio: () => boolean;
+  triggerSoundAtNode: (effect: S2SoundEffect, x: number, y: number) => {
+    triggered: boolean;
+    pan: number;
+    gain: number;
+  };
+  importXmidiBytes: (xmidiBytes: Uint8Array) => boolean;
+  audioTelemetry: () => {
+    enabled: boolean;
+    playedEventsCount: number;
+    lastEvent: SpatialAudioEventLog | null;
+    pcmLoaded: number;
+    xmidiLoaded: number;
+  };
   showBuildingSites: () => boolean;
   toggleBuildingSites: () => boolean;
   siteSummary: () => SiteSummary;
@@ -86,6 +103,7 @@ async function bootstrap(): Promise<void> {
   }
 
   const renderer = new WebGl2Renderer(canvas);
+  const audio = new SpatialAudioEngine();
   let engine = new WasmGameEngine(64, 64, 0x4c45_5232, 0x5345_5454);
   const assetStore = new LocalGoldAssetStore((name, bytes) =>
     wasm_inspect_asset_bytes(name, bytes)
@@ -107,6 +125,7 @@ async function bootstrap(): Promise<void> {
   const hudMapSelect = document.getElementById("hud-map-select") as HTMLSelectElement;
   const btnSites = document.getElementById("btn-sites") as HTMLButtonElement;
   const btnGfxMode = document.getElementById("btn-gfx-mode") as HTMLButtonElement;
+  const btnAudio = document.getElementById("btn-audio") as HTMLButtonElement;
   const folderInput = document.getElementById("gold-folder-input") as HTMLInputElement;
   const hudAssets = document.getElementById("hud-assets")!;
   const hudTick = document.getElementById("hud-tick")!;
@@ -156,6 +175,30 @@ async function bootstrap(): Promise<void> {
         const texBytes = await assetStore.loadAssetBytes(cand);
         if (texBytes) {
           tryUploadDecodedLbm(texBytes);
+          break;
+        }
+      }
+    }
+
+    // If SOUND.LST or SNG_*.DAT exist in IndexedDB, load PCM & XMIDI into SpatialAudioEngine!
+    if (audio.importedStats().pcmCount === 0) {
+      for (const sndPath of ["DATA/SOUNDDAT/SOUND.LST", "SOUND.LST"]) {
+        const sndBytes = await assetStore.loadAssetBytes(sndPath);
+        if (sndBytes) {
+          audio.loadSoundLstViaExtractor(sndBytes, (b, slot) => wasm_extract_sound_lst_pcm(b, slot));
+          break;
+        }
+      }
+    }
+    if (audio.importedStats().xmidiCount === 0) {
+      for (const sngPath of ["DATA/SOUNDDAT/SNG/SNG_0001.DAT", "SNG_0001.DAT"]) {
+        const sngBytes = await assetStore.loadAssetBytes(sngPath);
+        if (sngBytes) {
+          try {
+            audio.registerImportedXmidiSong(wasm_decode_xmidi_json(sngBytes));
+          } catch {
+            // Ignore malformed track
+          }
           break;
         }
       }
@@ -234,6 +277,23 @@ async function bootstrap(): Promise<void> {
     }
   });
 
+  const playNodeSfx = (effect: S2SoundEffect, x: number, y: number) => {
+    const sp = engine.spatial_audio_at_node(x, y);
+    const triggered = audio.triggerSpatial(effect, sp[0], sp[1]);
+    return { triggered, pan: sp[0], gain: sp[1] };
+  };
+
+  btnAudio.addEventListener("click", () => {
+    const on = audio.toggle();
+    btnAudio.textContent = on ? "Audio: Ein" : "Audio: Aus";
+  });
+
+  window.addEventListener("keydown", (ev) => {
+    if (ev.code === "KeyM" && document.activeElement?.tagName !== "SELECT") {
+      btnAudio.click();
+    }
+  });
+
   btnGfxMode.addEventListener("click", () => {
     gfxMode = gfxMode === "hd" ? "original-xbrz" : "hd";
     renderer.setOriginalXbrzMode(gfxMode === "original-xbrz");
@@ -284,12 +344,16 @@ async function bootstrap(): Promise<void> {
         const rid = engine.build_road_between(0, selectedRoadStartFlag, picked[0], picked[1], false);
         if (rid > 0) {
           renderer.uploadRoads(engine.road_vertices());
+          playNodeSfx("quarry", picked[0], picked[1]);
         }
         selectedRoadStartFlag = 0;
       } else if (existingFlag > 0) {
         selectedRoadStartFlag = existingFlag;
       } else {
-        engine.place_flag(0, picked[0], picked[1]);
+        const fid = engine.place_flag(0, picked[0], picked[1]);
+        if (fid > 0) {
+          playNodeSfx("hammer", picked[0], picked[1]);
+        }
       }
       syncHudText();
     }
@@ -367,6 +431,20 @@ async function bootstrap(): Promise<void> {
     },
     pickScreenNode: (screenX: number, screenY: number) => engine.pick_screen_node(screenX, screenY),
     uploadOriginalLbm: (lbmBytes: Uint8Array) => tryUploadDecodedLbm(lbmBytes),
+    toggleAudio: () => {
+      btnAudio.click();
+      return audio.isEnabled();
+    },
+    triggerSoundAtNode: (effect: S2SoundEffect, x: number, y: number) => playNodeSfx(effect, x, y),
+    importXmidiBytes: (xmidiBytes: Uint8Array) => {
+      try {
+        const json = wasm_decode_xmidi_json(xmidiBytes);
+        return audio.registerImportedXmidiSong(json);
+      } catch {
+        return false;
+      }
+    },
+    audioTelemetry: () => audio.telemetry(),
     showBuildingSites: () => engine.show_building_sites(),
     toggleBuildingSites: () => {
       setBuildingSitesVisible(!showSites);

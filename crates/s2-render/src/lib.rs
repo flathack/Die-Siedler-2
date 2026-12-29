@@ -73,6 +73,39 @@ impl Camera2D {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SpatialAudioParams {
+    /// Stereo pan in `-1.0` (hard left) .. `+1.0` (hard right).
+    pub pan: f32,
+    /// Attenuated gain in `0.0` (inaudible) .. `1.0` (close-up center).
+    pub gain: f32,
+}
+
+impl Camera2D {
+    /// Compute camera-position and zoom-dependent spatial stereo pan & distance gain for a world sound source.
+    pub fn spatial_audio_for_world_pos(&self, world_x: f32, world_y: f32) -> SpatialAudioParams {
+        let (sx, sy) = self.world_to_screen(world_x, world_y);
+        let half_w = (self.viewport_w * 0.5).max(1.0);
+        let half_h = (self.viewport_h * 0.5).max(1.0);
+
+        let norm_x = (sx - half_w) / half_w;
+        let norm_y = (sy - half_h) / half_h;
+        let pan = (norm_x * 0.85).clamp(-1.0, 1.0);
+
+        // Radial normalized distance from viewport center (`1.0` = viewport edge, `1.6` = silence cutoff)
+        let radial = (norm_x * norm_x + norm_y * norm_y).sqrt();
+        if radial >= 1.65 {
+            return SpatialAudioParams { pan, gain: 0.0 };
+        }
+        let dist_atten = (1.0 - (radial / 1.65).powi(2)).clamp(0.0, 1.0);
+        // Zoom factor: zoomed-in (`zoom > 1`) hears crisp detail, zoomed-out (`zoom < 1`) softens local foley
+        let zoom_scale = self.zoom.sqrt().clamp(0.45, 1.35) / 1.35;
+        let gain = (dist_atten * zoom_scale).clamp(0.0, 1.0);
+
+        SpatialAudioParams { pan, gain }
+    }
+}
+
 /// Compute 2D projected world position of a hex vertex `(x, y)` with its 3D height displacement.
 #[inline]
 pub fn node_world_pos(x: u16, y: u16, elevation: u8) -> (f32, f32) {
@@ -897,5 +930,28 @@ mod tests {
         let after = cam.screen_to_world(420.0, 260.0);
         assert!((before.0 - after.0).abs() < 1e-3);
         assert!((before.1 - after.1).abs() < 1e-3);
+    }
+
+    #[test]
+    fn spatial_audio_pans_left_right_and_attenuates_with_distance_and_zoom() {
+        let mut cam = Camera2D::new(1000.0, 600.0);
+        cam.center_x = 500.0;
+        cam.center_y = 300.0;
+        cam.zoom = 1.5;
+
+        let left_src = cam.spatial_audio_for_world_pos(280.0, 300.0);
+        let right_src = cam.spatial_audio_for_world_pos(720.0, 300.0);
+        let far_src = cam.spatial_audio_for_world_pos(3000.0, 3000.0);
+        assert!(left_src.pan < -0.25 && left_src.gain > 0.3);
+        assert!(right_src.pan > 0.25 && right_src.gain > 0.3);
+        assert_eq!(far_src.gain, 0.0);
+
+        let center_close = cam.spatial_audio_for_world_pos(500.0, 300.0);
+        cam.zoom = 0.4;
+        let center_zoomed_out = cam.spatial_audio_for_world_pos(500.0, 300.0);
+        assert!(
+            center_close.gain > center_zoomed_out.gain,
+            "zooming in must increase local work sound presence"
+        );
     }
 }

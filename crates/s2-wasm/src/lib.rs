@@ -3,8 +3,8 @@
 use js_sys::{Float32Array, Uint8Array, Uint16Array, Uint32Array};
 use s2_ai::AiController;
 use s2_formats::{
-    BobFile, DetectedFormat, GerFile, GouraudTable, IffImage, LstArchive, RtxMission, WldMap,
-    XmidiSong,
+    ArchiveItem, BobFile, DetectedFormat, GerFile, GouraudTable, IffImage, LstArchive, RtxMission,
+    SoundEntry, WldMap, XmidiSong,
 };
 use s2_render::{
     Camera2D, build_entity_instances, build_road_mesh, build_terrain_mesh, node_world_pos,
@@ -154,6 +154,16 @@ impl WasmGameEngine {
             ]
             .as_slice(),
         )
+    }
+
+    /// Compute `[pan, gain]` for a positional sound emitted at hex vertex `(x, y)`.
+    pub fn spatial_audio_at_node(&self, x: u16, y: u16) -> Float32Array {
+        let cx = x.min(self.world.width.saturating_sub(1));
+        let cy = y.min(self.world.height.saturating_sub(1));
+        let elev = self.world.heights[HexNode::new(cx, cy).index(self.world.width)];
+        let (wx, wy) = node_world_pos(cx, cy, elev);
+        let sp = self.camera.spatial_audio_for_world_pos(wx, wy);
+        Float32Array::from([sp.pan, sp.gain].as_slice())
     }
 
     pub fn terrain_vertices(&mut self) -> Float32Array {
@@ -537,6 +547,31 @@ pub fn wasm_decode_iff_indexed_atlas(lbm_bytes: &[u8]) -> Result<DecodedIndexedA
         palette_rgb,
         cycle_ranges,
     })
+}
+
+/// Decode an IFF `XMID` (`SNG_*.DAT` or `SOUND.LST` track 0) into JSON note events for WebAudio playback.
+#[wasm_bindgen]
+pub fn wasm_decode_xmidi_json(xmidi_bytes: &[u8]) -> Result<String, JsValue> {
+    let song = XmidiSong::parse(xmidi_bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    serde_json::to_string(&song).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Extract a specific `SOUND.LST` PCM effect slot (`slot_index`) as normalized `Float32Array` (`11025 Hz`).
+#[wasm_bindgen]
+pub fn wasm_extract_sound_lst_pcm(
+    sound_lst_bytes: &[u8],
+    slot_index: usize,
+) -> Result<Float32Array, JsValue> {
+    let lst = LstArchive::parse(sound_lst_bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    match lst.items.get(slot_index) {
+        Some(ArchiveItem::Sound(SoundEntry::Pcm(pcm))) => {
+            let f32s = pcm.to_f32_samples();
+            Ok(Float32Array::from(f32s.as_slice()))
+        }
+        _ => Err(JsValue::from_str(
+            "requested SOUND.LST slot does not contain PCM audio",
+        )),
+    }
 }
 
 /// Runs the exact 10,000-tick determinism benchmark inside WebAssembly and returns the 16-char hex hash.
