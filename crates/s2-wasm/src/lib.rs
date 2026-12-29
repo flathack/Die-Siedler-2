@@ -1,7 +1,10 @@
 //! `wasm-bindgen` browser bridge for Die Siedler II HD Remake.
 
 use js_sys::{Float32Array, Uint8Array, Uint16Array, Uint32Array};
-use s2_ai::AiController;
+use s2_ai::{
+    AI_GOLDEN_BENCHMARK_TICKS, AI_GOLDEN_SCENARIO_HASH, AiController, build_ai_scenario_world,
+    run_ai_determinism_scenario,
+};
 use s2_formats::{
     ArchiveItem, BobFile, DetectedFormat, GerFile, GouraudTable, IffImage, LstArchive, Palette256,
     RtxMission, SoundEntry, WldMap, XmidiSong,
@@ -282,6 +285,7 @@ pub struct WasmGameEngine {
     map_title: String,
     show_sites: bool,
     showcase_props: Vec<ShowcaseProp>,
+    ai_settlement_enabled: bool,
 }
 
 #[wasm_bindgen]
@@ -307,6 +311,7 @@ impl WasmGameEngine {
             map_title: "Standalone HD Insel".to_string(),
             show_sites: false,
             showcase_props: Vec::new(),
+            ai_settlement_enabled: false,
         }
     }
 
@@ -359,7 +364,11 @@ impl WasmGameEngine {
     }
 
     pub fn step_tick(&mut self) {
-        let cmds = self.ai.poll_commands(&self.world);
+        let cmds = if self.ai_settlement_enabled {
+            self.ai.poll_commands(&self.world)
+        } else {
+            self.ai.poll_commands_legacy(&self.world)
+        };
         for cmd in cmds {
             self.world.apply_command(cmd);
         }
@@ -642,6 +651,7 @@ impl WasmGameEngine {
     /// Starts a complete growing demo settlement for all four nations (Romans,
     /// Vikings, Nubians, Asians) with ~30 buildings, starter stock and tool orders.
     pub fn start_economy_demo(&mut self) -> u32 {
+        self.ai_settlement_enabled = false;
         self.world.economy =
             Economy::build_demo_for_all_nations(self.world.width, self.world.height);
         self.world.economy.buildings.len() as u32
@@ -718,6 +728,7 @@ impl WasmGameEngine {
 
     /// Starts the outdoor life demo (#65) on top of the four-nation economy demo.
     pub fn start_outdoor_demo(&mut self) -> u32 {
+        self.ai_settlement_enabled = false;
         if self.world.economy.is_empty() {
             self.world.economy =
                 Economy::build_demo_for_all_nations(self.world.width, self.world.height);
@@ -836,6 +847,7 @@ impl WasmGameEngine {
     /// visibility probe (explored ghost), an enemy barracks in attack range and an
     /// enemy outpost within catapult range.
     pub fn start_military_demo(&mut self) -> u32 {
+        self.ai_settlement_enabled = false;
         let w = self.world.width;
         let h = self.world.height;
         if self.world.economy.is_empty() {
@@ -1191,6 +1203,7 @@ impl WasmGameEngine {
     /// Starts the maritime demo (#67) with two coastal harbors, a shipyard-built
     /// fleet, overseas trade supplies and an unclaimed colony spot.
     pub fn start_maritime_demo(&mut self) -> u32 {
+        self.ai_settlement_enabled = false;
         let w = self.world.width;
         let h = self.world.height;
         let mut eco = Economy::new();
@@ -1385,6 +1398,22 @@ impl WasmGameEngine {
             expeditions_returned: m.stats.expeditions_returned,
         };
         serde_json::to_string(&summary).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Starts the deterministic AI live demo (#68): passive enemy HQ + AI player 1
+    /// with starter stock; the existing tick loop lets the AI expand autonomously.
+    pub fn start_ai_demo(&mut self) -> u32 {
+        self.world = build_ai_scenario_world();
+        self.ai = AiController::new(1);
+        self.ai_settlement_enabled = true;
+        self.terrain_dirty = true;
+        self.cached_terrain = build_terrain_mesh(&self.world);
+        self.map_title = "KI-Live-Demo".to_string();
+        self.world.economy.buildings.len() as u32
+    }
+
+    pub fn ai_scenario_ticks(&self) -> f64 {
+        AI_GOLDEN_BENCHMARK_TICKS as f64
     }
 
     pub fn economy_summary_json(&self) -> String {
@@ -1749,6 +1778,21 @@ pub fn wasm_extract_sound_lst_pcm(
             "requested SOUND.LST slot does not contain PCM audio",
         )),
     }
+}
+
+/// Runs the deterministic AI benchmark scenario inside WebAssembly (x86_64 == wasm32).
+#[wasm_bindgen]
+pub fn wasm_run_ai_determinism_benchmark_hex() -> String {
+    format!(
+        "{:016X}",
+        run_ai_determinism_scenario(AI_GOLDEN_BENCHMARK_TICKS)
+    )
+}
+
+/// Returns the pinned golden hash of the AI benchmark scenario.
+#[wasm_bindgen]
+pub fn wasm_ai_golden_hash_hex() -> String {
+    format!("{:016X}", AI_GOLDEN_SCENARIO_HASH)
 }
 
 /// Runs the exact 10,000-tick determinism benchmark inside WebAssembly and returns the 16-char hex hash.
