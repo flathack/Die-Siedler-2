@@ -1,13 +1,13 @@
 //! `.LST` (`0x4E20` magic) and `.IDX`/`.DAT` archive parsers for Settlers II Gold v1.51.
 
+use crate::FormatError;
 use crate::bitmap::{
-    parse_bitmap_font, parse_bitmap_player, parse_bitmap_raw, parse_bitmap_rle,
-    parse_bitmap_shadow, BitmapFont, IndexedSprite,
+    BitmapFont, IndexedSprite, parse_bitmap_font, parse_bitmap_player, parse_bitmap_raw,
+    parse_bitmap_rle, parse_bitmap_shadow,
 };
 use crate::cp437::decode_cp437;
 use crate::palette::Palette256;
-use crate::sound::{parse_bobtype1_sound, SoundEntry};
-use crate::FormatError;
+use crate::sound::{SoundEntry, parse_bobtype1_sound};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

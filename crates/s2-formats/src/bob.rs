@@ -1,9 +1,9 @@
 //! `.BOB` (`0x01F6` magic: `JOBS.BOB`, `CARRIER.BOB`, `CARRIER2.BOB`) parser and
 //! 6-direction body + tool/ware overlay composer with player color remapping.
 
-use crate::bitmap::{decode_player_rle_scanline, IndexedSprite, PIXEL_TRANSPARENT};
-use crate::palette::Palette256;
 use crate::FormatError;
+use crate::bitmap::{IndexedSprite, PIXEL_TRANSPARENT, decode_player_rle_scanline};
+use crate::palette::Palette256;
 use serde::{Deserialize, Serialize};
 
 pub const BOB_SPRITE_WIDTH: u16 = 32;

@@ -1,17 +1,17 @@
 //! `wasm-bindgen` browser bridge for Die Siedler II HD Remake.
 
-use js_sys::{Float32Array, Uint16Array, Uint8Array};
+use js_sys::{Float32Array, Uint8Array, Uint16Array, Uint32Array};
 use s2_ai::AiController;
 use s2_formats::{
     BobFile, DetectedFormat, GerFile, GouraudTable, IffImage, LstArchive, RtxMission, WldMap,
     XmidiSong,
 };
 use s2_render::{
-    build_entity_instances, build_terrain_mesh, node_world_pos, pick_nearest_node, Camera2D,
+    Camera2D, build_entity_instances, build_terrain_mesh, node_world_pos, pick_nearest_node,
 };
 use s2_sim::{
-    run_10k_determinism_benchmark, HexNode, SimCommand, SimWorld, GOLDEN_10K_STATE_HASH,
-    SIM_TICK_MS,
+    BuildingSite, GOLDEN_10K_STATE_HASH, HexNode, SIM_TICK_MS, SimCommand, SimWorld,
+    run_10k_determinism_benchmark,
 };
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
@@ -34,6 +34,7 @@ pub struct WasmGameEngine {
     terrain_dirty: bool,
     cached_terrain: Vec<f32>,
     map_title: String,
+    show_sites: bool,
 }
 
 #[wasm_bindgen]
@@ -57,6 +58,7 @@ impl WasmGameEngine {
             terrain_dirty: false,
             cached_terrain,
             map_title: "Standalone HD Insel".to_string(),
+            show_sites: false,
         }
     }
 
@@ -161,15 +163,42 @@ impl WasmGameEngine {
     }
 
     pub fn entity_instances(&self, alpha: f32) -> Float32Array {
-        let instances = build_entity_instances(&self.world, alpha);
+        let instances = build_entity_instances(&self.world, alpha, self.show_sites);
         Float32Array::from(instances.as_slice())
+    }
+
+    pub fn set_show_building_sites(&mut self, show: bool) {
+        self.show_sites = show;
+    }
+
+    pub fn show_building_sites(&self) -> bool {
+        self.show_sites
+    }
+
+    /// Returns counts `[none, flag, mine, hut, house, castle, harbor]` across the map.
+    pub fn site_counts(&self) -> Uint32Array {
+        let mut counts = [0u32; 7];
+        for &site in &self.world.building_sites {
+            counts[site as usize] += 1;
+        }
+        Uint32Array::from(counts.as_slice())
+    }
+
+    pub fn node_site(&self, x: u16, y: u16) -> u8 {
+        if x < self.world.width && y < self.world.height {
+            self.world.building_sites[HexNode::new(x, y).index(self.world.width)] as u8
+        } else {
+            BuildingSite::None as u8
+        }
     }
 
     pub fn pick_screen_node(&self, screen_x: f32, screen_y: f32) -> Uint16Array {
         let (wx, wy) = self.camera.screen_to_world(screen_x, screen_y);
         let node = pick_nearest_node(&self.world, wx, wy);
-        let elev = self.world.heights[node.index(self.world.width)] as u16;
-        Uint16Array::from([node.x, node.y, elev].as_slice())
+        let idx = node.index(self.world.width);
+        let elev = self.world.heights[idx] as u16;
+        let site = self.world.building_sites[idx] as u16;
+        Uint16Array::from([node.x, node.y, elev, site].as_slice())
     }
 
     pub fn place_flag(&mut self, player: u8, x: u16, y: u16) {

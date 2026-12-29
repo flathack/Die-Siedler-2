@@ -10,11 +10,35 @@ import { CanvasSampleStats, WebGl2Renderer } from "./webgl";
 
 export type GraphicsMode = "hd" | "original-xbrz";
 
+const SITE_LABELS = [
+  "Kein Bauplatz",
+  "Fahnenplatz",
+  "Bergwerkplatz",
+  "Hüttenplatz",
+  "Hausplatz",
+  "Burgplatz",
+  "Hafenplatz",
+] as const;
+
+export interface SiteSummary {
+  none: number;
+  flag: number;
+  mine: number;
+  hut: number;
+  house: number;
+  castle: number;
+  harbor: number;
+}
+
 export interface S2DebugApi {
   ready: boolean;
   rendererBackend: () => string;
   graphicsMode: () => GraphicsMode;
   toggleGraphicsMode: () => GraphicsMode;
+  showBuildingSites: () => boolean;
+  toggleBuildingSites: () => boolean;
+  siteSummary: () => SiteSummary;
+  nodeSite: (x: number, y: number) => number;
   run10kBenchmark: () => string;
   golden10kHash: () => string;
   stateHash: () => string;
@@ -54,6 +78,7 @@ async function bootstrap(): Promise<void> {
   );
 
   let gfxMode: GraphicsMode = "hd";
+  let showSites = false;
 
   const syncViewport = () => {
     const { width, height } = renderer.resizeToDisplaySize();
@@ -66,6 +91,7 @@ async function bootstrap(): Promise<void> {
 
   const hudMapTitle = document.getElementById("hud-map-title")!;
   const hudMapSelect = document.getElementById("hud-map-select") as HTMLSelectElement;
+  const btnSites = document.getElementById("btn-sites") as HTMLButtonElement;
   const btnGfxMode = document.getElementById("btn-gfx-mode") as HTMLButtonElement;
   const folderInput = document.getElementById("gold-folder-input") as HTMLInputElement;
   const hudAssets = document.getElementById("hud-assets")!;
@@ -79,6 +105,12 @@ async function bootstrap(): Promise<void> {
     hudTick.textContent = `Tick: ${engine.tick_count()}`;
     hudFlags.textContent = `Fahnen: ${engine.flag_count()}`;
     hudHash.textContent = `Hash: ${engine.state_hash_hex()}`;
+  };
+
+  const setBuildingSitesVisible = (visible: boolean) => {
+    showSites = visible;
+    engine.set_show_building_sites(showSites);
+    btnSites.textContent = showSites ? "Bauplätze: Ein" : "Bauplätze: Aus";
   };
 
   const refreshManifestUi = async (): Promise<LocalAssetManifest> => {
@@ -105,6 +137,7 @@ async function bootstrap(): Promise<void> {
   const loadMapFromStore = async (path: string): Promise<string> => {
     if (path === "__standalone__") {
       engine = new WasmGameEngine(64, 64, 0x4c45_5232, 0x5345_5454);
+      engine.set_show_building_sites(showSites);
       syncViewport();
       renderer.uploadTerrain(engine.terrain_vertices());
       syncHudText();
@@ -115,6 +148,7 @@ async function bootstrap(): Promise<void> {
       throw new Error(`Karte nicht in IndexedDB gefunden: ${path}`);
     }
     const title = engine.load_wld_bytes(bytes, 0x1510_1996);
+    engine.set_show_building_sites(showSites);
     renderer.uploadTerrain(engine.terrain_vertices());
     hudMapSelect.value = path;
     syncHudText();
@@ -123,6 +157,20 @@ async function bootstrap(): Promise<void> {
 
   hudMapSelect.addEventListener("change", () => {
     void loadMapFromStore(hudMapSelect.value);
+  });
+
+  btnSites.addEventListener("click", () => {
+    setBuildingSitesVisible(!showSites);
+    renderNow(0, performance.now() * 0.001);
+  });
+
+  // Original Settlers II shortcut: Spacebar toggles building-site symbols!
+  window.addEventListener("keydown", (ev) => {
+    if (ev.code === "Space" && document.activeElement?.tagName !== "SELECT") {
+      ev.preventDefault();
+      setBuildingSitesVisible(!showSites);
+      renderNow(0, performance.now() * 0.001);
+    }
   });
 
   btnGfxMode.addEventListener("click", () => {
@@ -141,7 +189,6 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  // Drag & Drop local files / folders onto the browser window (0 Bytes Upload!)
   window.addEventListener("dragover", (ev) => ev.preventDefault());
   window.addEventListener("drop", async (ev) => {
     ev.preventDefault();
@@ -154,7 +201,6 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  // Mouse pan, cursor-anchored zoom, and 3D node picking
   let isPanning = false;
   let lastMouseX = 0;
   let lastMouseY = 0;
@@ -185,7 +231,8 @@ async function bootstrap(): Promise<void> {
       engine.pan_camera(dx, dy);
     }
     const picked = engine.pick_screen_node(ev.offsetX * dpr, ev.offsetY * dpr);
-    hudCursor.textContent = `Knoten: (${picked[0]}, ${picked[1]}) · Höhe ${picked[2]}`;
+    const siteLabel = SITE_LABELS[picked[3]] ?? "Kein Bauplatz";
+    hudCursor.textContent = `Knoten: (${picked[0]}, ${picked[1]}) · Höhe ${picked[2]} · ${siteLabel}`;
   });
   canvas.addEventListener(
     "wheel",
@@ -211,6 +258,19 @@ async function bootstrap(): Promise<void> {
   renderNow(0, 0);
   syncHudText();
 
+  const readSiteSummary = (): SiteSummary => {
+    const c = engine.site_counts();
+    return {
+      none: c[0],
+      flag: c[1],
+      mine: c[2],
+      hut: c[3],
+      house: c[4],
+      castle: c[5],
+      harbor: c[6],
+    };
+  };
+
   window.__S2_DEBUG__ = {
     ready: true,
     rendererBackend: () => renderer.backendName(),
@@ -219,6 +279,14 @@ async function bootstrap(): Promise<void> {
       btnGfxMode.click();
       return gfxMode;
     },
+    showBuildingSites: () => engine.show_building_sites(),
+    toggleBuildingSites: () => {
+      setBuildingSitesVisible(!showSites);
+      renderNow(0, performance.now() * 0.001);
+      return showSites;
+    },
+    siteSummary: readSiteSummary,
+    nodeSite: (x: number, y: number) => engine.node_site(x, y),
     run10kBenchmark: () => wasm_run_10k_determinism_benchmark_hex(),
     golden10kHash: () => wasm_golden_10k_hash_hex(),
     stateHash: () => engine.state_hash_hex(),

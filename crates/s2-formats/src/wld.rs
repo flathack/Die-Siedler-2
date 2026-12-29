@@ -1,7 +1,7 @@
 //! `.WLD` / `.SWD` Settlers II map binary parser and serializer (all 14 data blocks + quirks).
 
-use crate::cp437::{decode_cp437, encode_cp437_fixed};
 use crate::FormatError;
+use crate::cp437::{decode_cp437, encode_cp437_fixed};
 use serde::{Deserialize, Serialize};
 
 pub const WLD_MAGIC: &[u8; 10] = b"WORLD_V1.0";

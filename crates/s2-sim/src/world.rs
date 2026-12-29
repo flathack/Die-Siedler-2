@@ -1,9 +1,10 @@
 //! Deterministic simulation world and fixed-timestep command loop.
 
 use crate::hash::CanonicalHasher;
-use crate::hex::{step_toroidal, HexDir, HexNode};
+use crate::hex::{HexDir, HexNode, step_toroidal};
 use crate::rng::DeterministicRng;
-use s2_formats::{LandscapeType, WldMap};
+use crate::sites::{BuildingSite, can_host_flag, recompute_all_sites};
+use s2_formats::{LandscapeType, UndergroundResource, WldMap};
 use serde::{Deserialize, Serialize};
 
 /// Simulation runs at 20 deterministic ticks per second (50 ms fixed timestep).
@@ -67,8 +68,14 @@ pub struct SimWorld {
     pub heights: Vec<u8>,
     pub tri_up: Vec<BiomeKind>,
     pub tri_down: Vec<BiomeKind>,
+    pub harbor_spots: Vec<bool>,
     pub tree_age: Vec<u8>,
+    pub granite: Vec<u8>,
+    pub resources: Vec<UndergroundResource>,
     pub flags: Vec<bool>,
+    pub territory_owner: Vec<Option<u8>>,
+    pub border_stones: Vec<bool>,
+    pub building_sites: Vec<BuildingSite>,
     pub hq_nodes: Vec<(u8, Nation, HexNode)>,
     pub critters: Vec<Critter>,
 }
@@ -84,7 +91,10 @@ impl SimWorld {
         let mut heights = vec![0u8; count];
         let mut tri_up = vec![BiomeKind::DeepWater; count];
         let mut tri_down = vec![BiomeKind::DeepWater; count];
+        let mut harbor_spots = vec![false; count];
         let mut tree_age = vec![0u8; count];
+        let mut granite = vec![0u8; count];
+        let mut resources = vec![UndergroundResource::None; count];
         let mut flags = vec![false; count];
 
         let cx = (w as i32) / 2;
@@ -98,7 +108,6 @@ impl SimWorld {
                 let dy = (y as i32) - cy;
                 let dist2 = dx * dx + dy * dy;
 
-                // Deterministic integer ridge modulation (zero floating point!)
                 let ridge = (((x as i32 * 17 + y as i32 * 31) & 15) - 7) * (max_r2 / 36);
                 let eff_d2 = (dist2 + ridge).max(0);
 
@@ -106,30 +115,52 @@ impl SimWorld {
                     0u8
                 } else {
                     let ratio_permille = ((max_r2 - eff_d2) * 1000 / max_r2) as u32;
-                    let base = (ratio_permille * 22 / 1000) as u8;
-                    let noise = (rng.next_u32() % 3) as u8;
-                    (base + 2 + noise).min(28)
+                    let base = (ratio_permille * 20 / 1000) as u8;
+                    let noise = (rng.next_u32() % 2) as u8;
+                    (base + 2 + noise).min(26)
                 };
                 heights[idx] = elev;
 
-                if elev > 3 && elev < 14 && (rng.next_u32() % 100) < 22 {
-                    tree_age[idx] = ((rng.next_u32() % 4) + 1) as u8;
+                if elev == 0 {
+                    resources[idx] = UndergroundResource::Fish(5);
+                } else if elev < 14 {
+                    resources[idx] = UndergroundResource::Water(5);
+                    if elev > 3 && (rng.next_u32() % 100) < 18 {
+                        tree_age[idx] = ((rng.next_u32() % 4) + 1) as u8;
+                    } else if elev > 5 && (rng.next_u32() % 100) < 4 {
+                        granite[idx] = 5;
+                    }
+                } else {
+                    resources[idx] = match (x.wrapping_mul(3) + y.wrapping_mul(5)) % 4 {
+                        0 => UndergroundResource::Coal(6),
+                        1 => UndergroundResource::Iron(5),
+                        2 => UndergroundResource::Gold(4),
+                        _ => UndergroundResource::Granite(6),
+                    };
                 }
             }
         }
 
-        // Flatten HQ plateau at center-west for Player 0 (Romans) and center-east for Player 1 (Vikings)
+        // Flatten HQ plateaus for Player 0 (Romans) and Player 1 (Vikings)
         let p0_hq = HexNode::new(w / 3, h / 2);
         let p1_hq = HexNode::new((w * 2) / 3, h / 2);
         for &hq in &[p0_hq, p1_hq] {
             let base_idx = hq.index(w);
             heights[base_idx] = 10;
             tree_age[base_idx] = 0;
+            granite[base_idx] = 0;
             for dir in HexDir::ALL {
                 let n = step_toroidal(hq, dir, w, h);
                 let n_idx = n.index(w);
                 heights[n_idx] = 10;
                 tree_age[n_idx] = 0;
+                granite[n_idx] = 0;
+                for dir2 in HexDir::ALL {
+                    let r2 = step_toroidal(n, dir2, w, h);
+                    let r2_idx = r2.index(w);
+                    heights[r2_idx] = 10;
+                    granite[r2_idx] = 0;
+                }
             }
             let flag_node = step_toroidal(hq, HexDir::SouthEast, w, h);
             flags[flag_node.index(w)] = true;
@@ -158,6 +189,42 @@ impl SimWorld {
             }
         }
 
+        // Shape 4 natural coastal harbor headlands (with dry SE flag landing + adjacent water)
+        let mut placed_harbors = 0usize;
+        for y in 4..(h - 4) {
+            for x in 4..(w - 4) {
+                if placed_harbors >= 4 {
+                    break;
+                }
+                if (x == cx as u16 || y == cy as u16 || x == (cx as u16 / 2 + 4))
+                    && (2..=4).contains(&heights[(y as usize) * (w as usize) + (x as usize)])
+                {
+                    let node = HexNode::new(x, y);
+                    let se = step_toroidal(node, HexDir::SouthEast, w, h);
+                    let nw = step_toroidal(node, HexDir::NorthWest, w, h);
+                    let touches_water = HexDir::ALL.iter().any(|&d| {
+                        let nb = step_toroidal(node, d, w, h);
+                        heights[nb.index(w)] <= 1
+                    });
+                    if touches_water && heights[se.index(w)] >= 2 {
+                        let idx = node.index(w);
+                        let se_idx = se.index(w);
+                        let nw_idx = nw.index(w);
+                        heights[idx] = 3;
+                        heights[se_idx] = 3;
+                        granite[idx] = 0;
+                        granite[se_idx] = 0;
+                        tri_up[idx] = BiomeKind::Meadow;
+                        tri_down[idx] = BiomeKind::Meadow;
+                        tri_up[nw_idx] = BiomeKind::Meadow;
+                        tri_down[nw_idx] = BiomeKind::Meadow;
+                        harbor_spots[idx] = true;
+                        placed_harbors += 1;
+                    }
+                }
+            }
+        }
+
         // Spawn deterministic roaming wild critters across the meadows
         let mut critters = Vec::with_capacity(24);
         let mut next_id = 1u32;
@@ -181,7 +248,7 @@ impl SimWorld {
             }
         }
 
-        Self {
+        let mut world = Self {
             tick: 0,
             width: w,
             height: h,
@@ -189,11 +256,19 @@ impl SimWorld {
             heights,
             tri_up,
             tri_down,
+            harbor_spots,
             tree_age,
+            granite,
+            resources,
             flags,
+            territory_owner: Vec::new(),
+            border_stones: vec![false; count],
+            building_sites: vec![BuildingSite::None; count],
             hq_nodes: vec![(0, Nation::Romans, p0_hq), (1, Nation::Vikings, p1_hq)],
             critters,
-        }
+        };
+        recompute_all_sites(&mut world, None);
+        world
     }
 
     /// Construct a deterministic `SimWorld` directly from a parsed Settlers II `.WLD` / `.SWD` map.
@@ -206,6 +281,8 @@ impl SimWorld {
         let heights = map.blocks.heights.clone();
         let mut tri_up = Vec::with_capacity(count);
         let mut tri_down = Vec::with_capacity(count);
+        let mut harbor_spots = vec![false; count];
+        let mut resources = Vec::with_capacity(count);
         for i in 0..count {
             tri_up.push(map_wld_texture_to_biome(
                 map.blocks.tex_up[i] & 0x3F,
@@ -215,13 +292,19 @@ impl SimWorld {
                 map.blocks.tex_down[i] & 0x3F,
                 map.landscape,
             ));
+            harbor_spots[i] =
+                (map.blocks.tex_up[i] & 0x40) != 0 || (map.blocks.tex_down[i] & 0x40) != 0;
+            resources.push(UndergroundResource::decode(map.blocks.resources[i]));
         }
 
         let mut tree_age = vec![0u8; count];
+        let mut granite = vec![0u8; count];
         for i in 0..count {
             let obj_t = map.blocks.object_type[i];
             if (0xC4..=0xC6).contains(&obj_t) {
                 tree_age[i] = ((map.blocks.object_index[i] & 3) + 1).min(4);
+            } else if (0xCC..=0xCD).contains(&obj_t) {
+                granite[i] = map.blocks.object_index[i].clamp(1, 6);
             }
         }
 
@@ -241,6 +324,8 @@ impl SimWorld {
             flags[flag.index(w)] = true;
             tree_age[hq.index(w)] = 0;
             tree_age[flag.index(w)] = 0;
+            granite[hq.index(w)] = 0;
+            granite[flag.index(w)] = 0;
         }
 
         let mut critters = Vec::new();
@@ -260,7 +345,7 @@ impl SimWorld {
             }
         }
 
-        Self {
+        let mut world = Self {
             tick: 0,
             width: w,
             height: h,
@@ -268,22 +353,32 @@ impl SimWorld {
             heights,
             tri_up,
             tri_down,
+            harbor_spots,
             tree_age,
+            granite,
+            resources,
             flags,
+            territory_owner: Vec::new(),
+            border_stones: vec![false; count],
+            building_sites: vec![BuildingSite::None; count],
             hq_nodes,
             critters,
-        }
+        };
+        recompute_all_sites(&mut world, None);
+        world
     }
 
     pub fn apply_command(&mut self, cmd: SimCommand) {
         match cmd {
             SimCommand::PlaceFlag { node, .. } => {
-                if node.x < self.width && node.y < self.height {
+                if node.x < self.width
+                    && node.y < self.height
+                    && can_host_flag(self, node, None, false)
+                {
                     let idx = node.index(self.width);
-                    if !self.tri_up[idx].is_water() && self.heights[idx] > 1 {
-                        self.flags[idx] = true;
-                        self.tree_age[idx] = 0;
-                    }
+                    self.flags[idx] = true;
+                    self.tree_age[idx] = 0;
+                    recompute_all_sites(self, None);
                 }
             }
             SimCommand::CycleTreeGrowthBoost { node } => {
@@ -291,6 +386,7 @@ impl SimWorld {
                     let idx = node.index(self.width);
                     if self.heights[idx] > 2 {
                         self.tree_age[idx] = (self.tree_age[idx] + 1).min(4);
+                        recompute_all_sites(self, None);
                     }
                 }
             }
@@ -309,7 +405,6 @@ impl SimWorld {
             if critter.progress_permille >= 1000 {
                 critter.node = critter.target;
                 critter.progress_permille -= 1000;
-                // Choose next dry land neighbor deterministically
                 let base_dir = (self.rng.next_u32() % 6) as usize;
                 let mut chosen = (critter.dir.opposite(), critter.node);
                 for offset in 0..6 {
@@ -356,9 +451,19 @@ impl SimWorld {
         for &b in &self.tri_down {
             h.write_u8(b as u8);
         }
+        for &hs in &self.harbor_spots {
+            h.write_bool(hs);
+        }
         h.write_bytes(&self.tree_age);
+        h.write_bytes(&self.granite);
+        for &r in &self.resources {
+            h.write_u8(r.encode());
+        }
         for &f in &self.flags {
             h.write_bool(f);
+        }
+        for &bs in &self.building_sites {
+            h.write_u8(bs as u8);
         }
         h.write_u32(self.hq_nodes.len() as u32);
         for &(pid, nation, node) in &self.hq_nodes {
@@ -384,7 +489,7 @@ impl SimWorld {
 
 fn map_wld_texture_to_biome(tex_id: u8, landscape: LandscapeType) -> BiomeKind {
     match tex_id {
-        0x00 => BiomeKind::Steppe, // Savannah / Steppe
+        0x00 => BiomeKind::Steppe,
         0x01 | 0x0B..=0x0D => BiomeKind::MountainRock,
         0x02 => {
             if landscape == LandscapeType::Wasteland {
@@ -419,8 +524,8 @@ fn classify_elevation_biome(elev: u8, x: u16, y: u16) -> BiomeKind {
             }
         }
         10..=13 => BiomeKind::Steppe,
-        14..=16 => BiomeKind::MountainMeadow,
-        17..=23 => BiomeKind::MountainRock,
+        14..=15 => BiomeKind::MountainMeadow,
+        16..=22 => BiomeKind::MountainRock,
         _ => BiomeKind::SnowPeak,
     }
 }
@@ -451,4 +556,4 @@ pub fn run_10k_determinism_benchmark() -> u64 {
 }
 
 /// Pinned golden 64-bit state hash for the 10,000-tick benchmark across all target architectures.
-pub const GOLDEN_10K_STATE_HASH: u64 = 0xC62A_78F7_2A19_B8D3;
+pub const GOLDEN_10K_STATE_HASH: u64 = 0x365F_A923_BF41_2D2F;

@@ -3,14 +3,19 @@
 pub mod hash;
 pub mod hex;
 pub mod rng;
+pub mod sites;
 pub mod world;
 
 pub use hash::CanonicalHasher;
-pub use hex::{step_clamped, step_toroidal, HexDir, HexNode};
+pub use hex::{HexDir, HexNode, step_clamped, step_toroidal};
 pub use rng::DeterministicRng;
+pub use sites::{
+    BuildingSite, TerrainSiteClass, can_host_flag, evaluate_site, incident_triangles,
+    recompute_all_sites,
+};
 pub use world::{
-    run_10k_determinism_benchmark, BiomeKind, Critter, Nation, SimCommand, SimWorld,
-    GOLDEN_10K_STATE_HASH, SIM_TICK_HZ, SIM_TICK_MS,
+    BiomeKind, Critter, GOLDEN_10K_STATE_HASH, Nation, SIM_TICK_HZ, SIM_TICK_MS, SimCommand,
+    SimWorld, run_10k_determinism_benchmark,
 };
 
 #[cfg(test)]

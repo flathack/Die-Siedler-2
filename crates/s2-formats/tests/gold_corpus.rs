@@ -6,7 +6,7 @@
 use s2_formats::{
     ArchiveItem, BobFile, ColorCycleRange, GerFile, GouraudTable, IdxDatArchive, IffImage,
     LandscapeType, LstArchive, MapAnimal, Palette256, RtxMission, SoundEntry, UndergroundResource,
-    WldArea, WldBlocks, WldMap, XmidiSong, WLD_HARBOR_FLAG,
+    WLD_HARBOR_FLAG, WldArea, WldBlocks, WldMap, XmidiSong,
 };
 use std::env;
 use std::fs;

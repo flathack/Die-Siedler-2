@@ -120,13 +120,20 @@ void main() {
   if (i_kind > 2.5 && i_kind < 3.5) {
     // Headquarters footprint
     sizePx = vec2(84.0, 76.0) * i_scale;
-  } else if (i_kind > 3.5) {
+  } else if (i_kind > 3.5 && i_kind < 4.5) {
     // Roaming critter footprint
     sizePx = vec2(18.0, 14.0) * i_scale;
+  } else if (i_kind > 4.5 && i_kind < 5.5) {
+    // Granite boulder outcrop
+    sizePx = vec2(30.0, 26.0) * i_scale;
+  } else if (i_kind > 5.5) {
+    // Building site overlay symbol centered on vertex
+    sizePx = vec2(22.0, 22.0) * i_scale;
   }
 
-  // Anchor sprite bottom-center at hex node position
-  vec2 offsetWorld = vec2(a_quad.x * sizePx.x * 0.5, (a_quad.y - 0.85) * sizePx.y * 0.5);
+  // Anchor sprite bottom-center at hex node position (or center for building-site badges)
+  float anchorShift = i_kind > 5.5 ? -0.15 : -0.85;
+  vec2 offsetWorld = vec2(a_quad.x * sizePx.x * 0.5, (a_quad.y + anchorShift) * sizePx.y * 0.5);
   vec2 worldPt = i_worldPos + offsetWorld;
   vec2 screenPx = (worldPt - u_camCenter) * u_camZoom + u_viewport * 0.5;
   vec2 ndc = vec2(
@@ -218,12 +225,75 @@ void main() {
     discard;
   }
 
-  // Kind 4: Animated wild forest critter (deer / rabbit silhouette)
-  float body = length((p - vec2(0.0, 0.15)) * vec2(1.15, 1.8));
-  float head = length((p - vec2(0.38, -0.18)) * vec2(1.9, 1.9));
-  if (body < 0.72 || head < 0.52) {
-    vec3 fur = v_variant < 0.5 ? vec3(0.66, 0.46, 0.26) : vec3(0.78, 0.74, 0.68);
-    outColor = vec4(fur * (0.92 - p.y * 0.18), 1.0);
+  if (v_kind < 4.5) {
+    // Kind 4: Animated wild forest critter (deer / rabbit silhouette)
+    float body = length((p - vec2(0.0, 0.15)) * vec2(1.15, 1.8));
+    float head = length((p - vec2(0.38, -0.18)) * vec2(1.9, 1.9));
+    if (body < 0.72 || head < 0.52) {
+      vec3 fur = v_variant < 0.5 ? vec3(0.66, 0.46, 0.26) : vec3(0.78, 0.74, 0.68);
+      outColor = vec4(fur * (0.92 - p.y * 0.18), 1.0);
+      return;
+    }
+    discard;
+  }
+
+  if (v_kind < 5.5) {
+    // Kind 5: Layered granite boulder outcrop
+    float b1 = length((p - vec2(-0.18, 0.22)) * vec2(1.3, 1.6));
+    float b2 = length((p - vec2(0.22, 0.28)) * vec2(1.5, 1.7));
+    float b3 = length((p - vec2(0.0, -0.08)) * vec2(1.4, 1.5));
+    if (b1 < 0.78 || b2 < 0.72 || b3 < 0.74) {
+      float facet = 0.82 - p.x * 0.24 - p.y * 0.20;
+      outColor = vec4(vec3(0.68, 0.67, 0.64) * facet, 1.0);
+      return;
+    }
+    discard;
+  }
+
+  // Kind 6: Authentic Settlers II Building-Site Overlay Symbols
+  // v_variant: 1=Flag, 2=Mine, 3=Hut, 4=House, 5=Castle, 6=Harbor
+  if (v_variant < 1.5) {
+    // Flag site: golden flag Pennant + post
+    if (abs(p.x + 0.18) < 0.08 && abs(p.y) < 0.62) {
+      outColor = vec4(0.95, 0.84, 0.35, 1.0);
+      return;
+    }
+    if (p.x >= -0.10 && p.x <= 0.48 && p.y >= -0.58 && p.y <= -0.10) {
+      outColor = vec4(0.98, 0.78, 0.18, 1.0);
+      return;
+    }
+    discard;
+  }
+  if (v_variant < 2.5) {
+    // Mine site: crossed pickaxe / timber mine portal in iron-gold
+    bool arch = abs(p.x) < 0.56 && p.y > -0.45 && p.y < 0.55 && (abs(p.x) > 0.36 || p.y < -0.22);
+    bool pick = abs(p.x - p.y * 0.7) < 0.11 && abs(p.y) < 0.48;
+    if (arch || pick) {
+      outColor = vec4(0.95, 0.66, 0.22, 1.0);
+      return;
+    }
+    discard;
+  }
+  if (v_variant < 5.5) {
+    // Hut (3), House (4), Castle (5): progressive house/turret silhouette in bright parchment-gold
+    float scaleW = v_variant < 3.5 ? 0.38 : (v_variant < 4.5 ? 0.54 : 0.72);
+    bool baseBox = abs(p.x) < scaleW && p.y >= 0.0 && p.y <= 0.62;
+    bool roofTri = p.y >= -0.56 && p.y < 0.02 && abs(p.x) <= scaleW * ((p.y + 0.58) / 0.60);
+    bool turret = v_variant > 4.5 && abs(abs(p.x) - 0.56) < 0.16 && p.y >= -0.48 && p.y <= 0.62;
+    if (baseBox || roofTri || turret) {
+      vec3 badgeCol = v_variant > 4.5 ? vec3(1.0, 0.88, 0.36) : vec3(0.94, 0.82, 0.44);
+      float rim = (abs(p.x) > scaleW - 0.10 || p.y > 0.50) ? 0.72 : 1.05;
+      outColor = vec4(badgeCol * rim, 1.0);
+      return;
+    }
+    discard;
+  }
+  // Harbor site (6): royal blue & gold anchor emblem
+  float ring = abs(length(p) - 0.62);
+  bool crossV = abs(p.x) < 0.10 && abs(p.y) < 0.52;
+  bool crossH = abs(p.y + 0.12) < 0.09 && abs(p.x) < 0.38;
+  if (ring < 0.11 || crossV || crossH) {
+    outColor = vec4(0.32, 0.84, 1.0, 1.0);
     return;
   }
   discard;

@@ -1,7 +1,7 @@
 //! `.GER` / `.ENG` text parser (both `0xFDE7` binary offset string tables and plain CP437 help/credits).
 
-use crate::cp437::decode_cp437;
 use crate::FormatError;
+use crate::cp437::decode_cp437;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

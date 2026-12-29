@@ -49,7 +49,7 @@ test.describe("Issue #60: Standalone HD Boot, WebGL2 Rendering & 10k-Tick WASM D
         golden10k: api.golden10kHash(),
       };
     });
-    expect(hashCheck.wasm10k).toBe("C62A78F72A19B8D3");
+    expect(hashCheck.wasm10k).toBe("365FA923BF412D2F");
     expect(hashCheck.wasm10k).toBe(hashCheck.golden10k);
 
     // 3. Verify interactive 3D height picking + deterministic flag placement on canvas click

@@ -1,6 +1,6 @@
 //! Deterministic computer opponent AI (`s2-ai`).
 
-use s2_sim::{step_toroidal, HexDir, SimCommand, SimWorld};
+use s2_sim::{HexDir, SimCommand, SimWorld, step_toroidal};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

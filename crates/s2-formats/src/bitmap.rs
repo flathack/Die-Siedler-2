@@ -1,7 +1,7 @@
 //! Settlers II sprite bitmap decoders (`BobType` 2 RLE, 3 Font, 4 Player-Colored RLE, 7 Shadow, 14 Raw).
 
-use crate::palette::{Palette256, PLAYER_PALETTE_BASES};
 use crate::FormatError;
+use crate::palette::{PLAYER_PALETTE_BASES, Palette256};
 use serde::{Deserialize, Serialize};
 
 pub const PIXEL_TRANSPARENT: u16 = 0xFFFF;

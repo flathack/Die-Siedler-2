@@ -1,7 +1,7 @@
 //! GPU terrain mesh generator (Gouraud-shaded Up/Down triangle grid), camera math,
 //! 3D height ray picking, and sub-tick entity interpolation.
 
-use s2_sim::{step_toroidal, BiomeKind, HexDir, HexNode, SimWorld};
+use s2_sim::{BiomeKind, BuildingSite, HexDir, HexNode, SimWorld, step_toroidal};
 use serde::{Deserialize, Serialize};
 
 pub const TILE_WIDTH: f32 = 56.0;
@@ -80,7 +80,6 @@ pub fn compute_gouraud_shade(world: &SimWorld, node: HexNode) -> f32 {
     let h_e = world.heights[step_toroidal(node, HexDir::East, w, h).index(w)] as f32;
     let h_se = world.heights[step_toroidal(node, HexDir::SouthEast, w, h).index(w)] as f32;
 
-    // Sunlight from South-West / West-North-West matching classic S2 relief contrast
     let slope = (h_c - h_e) * 0.055 + (h_w - h_c) * 0.045 + (h_nw - h_se) * 0.035;
     (1.0 + slope).clamp(0.42, 1.38)
 }
@@ -110,7 +109,6 @@ pub fn build_terrain_mesh(world: &SimWorld) -> Vec<f32> {
         return Vec::new();
     }
 
-    // Precompute per-vertex shades
     let total = (w as usize) * (h as usize);
     let mut shades = vec![1.0f32; total];
     for y in 0..h {
@@ -120,14 +118,12 @@ pub fn build_terrain_mesh(world: &SimWorld) -> Vec<f32> {
         }
     }
 
-    // Render non-wrapping interior quads `(0..w-1, 0..h-1)` so edge wrapping triangles don't span screen
     let tri_pairs = ((w - 1) as usize) * ((h - 1) as usize);
     let mut out = Vec::with_capacity(tri_pairs * 6 * TERRAIN_VERTEX_FLOATS);
 
     for y in 0..(h - 1) {
         for x in 0..(w - 1) {
             if x == 0 && (y & 1) == 0 {
-                // On even rows SW would wrap to w-1; skip leftmost margin column cleanly
                 continue;
             }
             let a = HexNode::new(x, y);
@@ -145,7 +141,6 @@ pub fn build_terrain_mesh(world: &SimWorld) -> Vec<f32> {
             let pse = node_world_pos(se.x, se.y, world.heights[idx_se]);
             let pe = node_world_pos(e.x, e.y, world.heights[idx_e]);
 
-            // Up-pointing / RSU triangle: (A, SW, SE)
             let b_up = world.tri_up[idx_a];
             let c_up = biome_rgb(b_up);
             let w_up = if b_up.is_water() { 1.0 } else { 0.0 };
@@ -177,7 +172,6 @@ pub fn build_terrain_mesh(world: &SimWorld) -> Vec<f32> {
                 (1.0, 1.0),
             );
 
-            // Down-pointing / USD triangle: (A, SE, E)
             let b_dn = world.tri_down[idx_a];
             let c_dn = biome_rgb(b_dn);
             let w_dn = if b_dn.is_water() { 1.0 } else { 0.0 };
@@ -229,14 +223,29 @@ fn push_vertex(
     ]);
 }
 
-/// Builds sub-tick interpolated sprite instances (`alpha` in `0.0..=1.0`) for trees, HQs, flags, and critters.
-pub fn build_entity_instances(world: &SimWorld, alpha: f32) -> Vec<f32> {
+/// Builds sub-tick interpolated sprite instances (`alpha` in `0.0..=1.0`) for trees, granite,
+/// optional building-site overlay icons, flags, HQs, and critters.
+pub fn build_entity_instances(world: &SimWorld, alpha: f32, show_building_sites: bool) -> Vec<f32> {
     let a = alpha.clamp(0.0, 1.0);
     let w = world.width;
     let h = world.height;
     let mut out = Vec::new();
 
-    // 1. Trees (kind = 1.0)
+    // 0. Optional building-site overlay icons rendered directly above ground vertices (kind = 6.0)
+    if show_building_sites {
+        for y in 1..(h - 1) {
+            for x in 1..(w - 1) {
+                let idx = (y as usize) * (w as usize) + (x as usize);
+                let site = world.building_sites[idx];
+                if site != BuildingSite::None {
+                    let pos = node_world_pos(x, y, world.heights[idx]);
+                    out.extend_from_slice(&[pos.0, pos.1, 6.0, site as u8 as f32, 0.0, 0.0, 1.0]);
+                }
+            }
+        }
+    }
+
+    // 1. Trees (kind = 1.0), Flags (kind = 2.0), and Granite Boulders (kind = 5.0)
     for y in 1..(h - 1) {
         for x in 1..(w - 1) {
             let idx = (y as usize) * (w as usize) + (x as usize);
@@ -246,7 +255,12 @@ pub fn build_entity_instances(world: &SimWorld, alpha: f32) -> Vec<f32> {
                 let scale = 0.55 + (age as f32) * 0.14;
                 out.extend_from_slice(&[pos.0, pos.1, 1.0, age as f32, 0.0, 0.0, scale]);
             }
-            // 2. Flags (kind = 2.0)
+            let gran = world.granite[idx];
+            if gran > 0 {
+                let pos = node_world_pos(x, y, world.heights[idx]);
+                let scale = 0.65 + (gran.min(6) as f32) * 0.08;
+                out.extend_from_slice(&[pos.0, pos.1, 5.0, gran as f32, 0.0, 0.0, scale]);
+            }
             if world.flags[idx] {
                 let pos = node_world_pos(x, y, world.heights[idx]);
                 out.extend_from_slice(&[pos.0, pos.1, 2.0, 0.0, 0.0, 0.0, 1.0]);
@@ -272,7 +286,6 @@ pub fn build_entity_instances(world: &SimWorld, alpha: f32) -> Vec<f32> {
     for c in &world.critters {
         let p0 = node_world_pos(c.node.x, c.node.y, world.heights[c.node.index(w)]);
         let p1 = node_world_pos(c.target.x, c.target.y, world.heights[c.target.index(w)]);
-        // Avoid screen-spanning interpolation if wrapping across map border
         if (p1.0 - p0.0).abs() > TILE_WIDTH * 3.0 || (p1.1 - p0.1).abs() > TILE_HEIGHT * 3.0 {
             continue;
         }
@@ -293,7 +306,6 @@ pub fn pick_nearest_node(world: &SimWorld, world_x: f32, world_y: f32) -> HexNod
     let mut best_node = HexNode::new(approx_x as u16, approx_y as u16);
     let mut best_d2 = f32::MAX;
 
-    // Search wide enough vertically to handle high mountain elevation displacements
     for dy in -6..=8 {
         let y = (approx_y + dy).clamp(0, world.height as i32 - 1) as u16;
         for dx in -3..=3 {
@@ -320,6 +332,13 @@ mod tests {
         let mesh = build_terrain_mesh(&world);
         assert!(mesh.len() > 10_000);
         assert!(mesh.len().is_multiple_of(6 * TERRAIN_VERTEX_FLOATS));
+
+        let without_sites = build_entity_instances(&world, 0.5, false);
+        let with_sites = build_entity_instances(&world, 0.5, true);
+        assert!(
+            with_sites.len() > without_sites.len(),
+            "enabling building-site overlay must emit additional site instances"
+        );
 
         let target = HexNode::new(24, 24);
         let (wx, wy) = node_world_pos(target.x, target.y, world.heights[target.index(world.width)]);

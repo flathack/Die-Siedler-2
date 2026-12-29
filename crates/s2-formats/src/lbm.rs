@@ -1,8 +1,8 @@
 //! IFF `LBM` / `BBM` (`FORM` -> `PBM ` / `ILBM`) decoder including ByteRun1 RLE,
 //! 256-color `CMAP` palettes, and `CRNG` water/lava color-cycling ranges.
 
-use crate::palette::{ColorCycleRange, Palette256};
 use crate::FormatError;
+use crate::palette::{ColorCycleRange, Palette256};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
