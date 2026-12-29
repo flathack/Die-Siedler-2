@@ -1,6 +1,22 @@
 /**
- * WebGL2 3D Gouraud-shaded triangle terrain and isometric HD sprite renderer.
+ * WebGL2 3D Gouraud-shaded triangle terrain engine with:
+ * 1. 11-layer HD Biome Texture Array, directional mountain elevation drop-shadows,
+ *    smooth barycentric biome transitions, animated water & rolling shoreline surf/foam,
+ * 2. Live-switchable Original 1.51 Indexed Texture + Real-Time CRNG Water/Lava Palette Cycling
+ *    + GPU 3x3 xBRZ Edge-Directed Pixel-Art Upscaling Shader,
+ * 3. Sub-tick (`alpha`) interpolated isometric HD sprite instances.
  */
+
+import {
+  BIOME_LAYER_COUNT,
+  BIOME_TEX_SIZE,
+  OriginalIndexedAtlasData,
+  buildCleanRoomIndexedRetroAtlas,
+  buildProceduralHdBiomeArray,
+  evaluateCycledPaletteRgba,
+} from "./hd-terrain-textures";
+
+const TERRAIN_STRIDE_FLOATS = 14;
 
 const TERRAIN_VS = `#version 300 es
 precision highp float;
@@ -8,9 +24,13 @@ precision highp float;
 layout(location = 0) in vec2 a_pos;
 layout(location = 1) in vec3 a_color;
 layout(location = 2) in float a_shade;
-layout(location = 3) in float a_biome;
-layout(location = 4) in float a_water;
-layout(location = 5) in vec2 a_uv;
+layout(location = 3) in float a_shadow;
+layout(location = 4) in float a_biome;
+layout(location = 5) in float a_water;
+layout(location = 6) in float a_coastFoam;
+layout(location = 7) in float a_fogVis;
+layout(location = 8) in vec2 a_uv;
+layout(location = 9) in float a_baryId;
 
 uniform vec2 u_camCenter;
 uniform float u_camZoom;
@@ -18,10 +38,14 @@ uniform vec2 u_viewport;
 
 out vec3 v_color;
 out float v_shade;
+out float v_shadow;
 out float v_biome;
 out float v_water;
+out float v_coastFoam;
+out float v_fogVis;
 out vec2 v_uv;
 out vec2 v_worldPos;
+out vec3 v_bary;
 
 void main() {
   vec2 screenPx = (a_pos - u_camCenter) * u_camZoom + u_viewport * 0.5;
@@ -32,65 +56,211 @@ void main() {
   gl_Position = vec4(ndc, 0.0, 1.0);
   v_color = a_color;
   v_shade = a_shade;
+  v_shadow = a_shadow;
   v_biome = a_biome;
   v_water = a_water;
+  v_coastFoam = a_coastFoam;
+  v_fogVis = a_fogVis;
   v_uv = a_uv;
   v_worldPos = a_pos;
+
+  if (a_baryId < 0.5) {
+    v_bary = vec3(1.0, 0.0, 0.0);
+  } else if (a_baryId < 1.5) {
+    v_bary = vec3(0.0, 1.0, 0.0);
+  } else {
+    v_bary = vec3(0.0, 0.0, 1.0);
+  }
 }
 `;
 
 const TERRAIN_FS = `#version 300 es
 precision highp float;
+precision highp sampler2DArray;
 
 in vec3 v_color;
 in float v_shade;
+in float v_shadow;
 in float v_biome;
 in float v_water;
+in float v_coastFoam;
+in float v_fogVis;
 in vec2 v_uv;
 in vec2 v_worldPos;
+in vec3 v_bary;
 
 uniform float u_timeSec;
+uniform int u_originalXbrzMode;
+uniform sampler2DArray u_hdBiomes;
+uniform sampler2D u_origIndexed;
+uniform sampler2D u_origPalette;
+uniform vec2 u_origAtlasSize;
+uniform int u_origIsImportedTexLbm;
 
 out vec4 outColor;
 
-float hash21(vec2 p) {
-  p = fract(p * vec2(123.34, 456.21));
-  p += dot(p, p + 45.32);
-  return fract(p.x * p.y);
+float yuvDist(vec3 a, vec3 b) {
+  vec3 d = a - b;
+  float y = dot(d, vec3(0.299, 0.587, 0.114));
+  float u = dot(d, vec3(-0.147, -0.289, 0.436));
+  float v = dot(d, vec3(0.615, -0.515, -0.100));
+  return sqrt(y * y * 2.2 + u * u + v * v);
 }
 
-float valueNoise(vec2 p) {
-  vec2 i = floor(p);
-  vec2 f = fract(p);
-  vec2 u = f * f * (3.0 - 2.0 * f);
-  float a = hash21(i);
-  float b = hash21(i + vec2(1.0, 0.0));
-  float c = hash21(i + vec2(0.0, 1.0));
-  float d = hash21(i + vec2(1.0, 1.0));
-  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+vec3 fetchOrigTexel(ivec2 coord, ivec2 size) {
+  ivec2 wrapped = ((coord % size) + size) % size;
+  float rawIdx = texelFetch(u_origIndexed, wrapped, 0).r;
+  int palIdx = clamp(int(floor(rawIdx * 255.0 + 0.5)), 0, 255);
+  return texelFetch(u_origPalette, ivec2(palIdx, 0), 0).rgb;
+}
+
+vec3 sampleOriginalXbrz(vec2 atlasUv) {
+  ivec2 size = ivec2(max(u_origAtlasSize, vec2(16.0)));
+  vec2 fpos = atlasUv * vec2(size) - 0.5;
+  ivec2 base = ivec2(floor(fpos));
+  vec2 fp = fract(fpos);
+
+  // 3x3 neighborhood around center pixel E
+  vec3 A = fetchOrigTexel(base + ivec2(-1, -1), size);
+  vec3 B = fetchOrigTexel(base + ivec2( 0, -1), size);
+  vec3 C = fetchOrigTexel(base + ivec2( 1, -1), size);
+  vec3 D = fetchOrigTexel(base + ivec2(-1,  0), size);
+  vec3 E = fetchOrigTexel(base + ivec2( 0,  0), size);
+  vec3 F = fetchOrigTexel(base + ivec2( 1,  0), size);
+  vec3 G = fetchOrigTexel(base + ivec2(-1,  1), size);
+  vec3 H = fetchOrigTexel(base + ivec2( 0,  1), size);
+  vec3 I = fetchOrigTexel(base + ivec2( 1,  1), size);
+
+  // Edge-directed 4-corner xBRZ diagonal contour reconstruction
+  vec3 res = E;
+
+  // Top-left quadrant: check diagonal D-B vs E-A
+  if (fp.x < 0.5 && fp.y < 0.5) {
+    float d_DB = yuvDist(D, B);
+    float d_EA = yuvDist(E, A) + yuvDist(E, C) * 0.25 + yuvDist(E, G) * 0.25;
+    if (d_DB < 0.16 && d_DB + 0.04 < d_EA) {
+      vec3 diag = mix(D, B, 0.5);
+      float w = smoothstep(0.35, 0.05, fp.x + fp.y);
+      res = mix(res, diag, w * 0.88);
+    }
+  }
+  // Top-right quadrant: check diagonal B-F vs E-C
+  if (fp.x >= 0.5 && fp.y < 0.5) {
+    float d_BF = yuvDist(B, F);
+    float d_EC = yuvDist(E, C) + yuvDist(E, A) * 0.25 + yuvDist(E, I) * 0.25;
+    if (d_BF < 0.16 && d_BF + 0.04 < d_EC) {
+      vec3 diag = mix(B, F, 0.5);
+      float w = smoothstep(0.35, 0.05, (1.0 - fp.x) + fp.y);
+      res = mix(res, diag, w * 0.88);
+    }
+  }
+  // Bottom-left quadrant: check diagonal D-H vs E-G
+  if (fp.x < 0.5 && fp.y >= 0.5) {
+    float d_DH = yuvDist(D, H);
+    float d_EG = yuvDist(E, G) + yuvDist(E, A) * 0.25 + yuvDist(E, I) * 0.25;
+    if (d_DH < 0.16 && d_DH + 0.04 < d_EG) {
+      vec3 diag = mix(D, H, 0.5);
+      float w = smoothstep(0.35, 0.05, fp.x + (1.0 - fp.y));
+      res = mix(res, diag, w * 0.88);
+    }
+  }
+  // Bottom-right quadrant: check diagonal F-H vs E-I
+  if (fp.x >= 0.5 && fp.y >= 0.5) {
+    float d_FH = yuvDist(F, H);
+    float d_EI = yuvDist(E, I) + yuvDist(E, C) * 0.25 + yuvDist(E, G) * 0.25;
+    if (d_FH < 0.16 && d_FH + 0.04 < d_EI) {
+      vec3 diag = mix(F, H, 0.5);
+      float w = smoothstep(0.35, 0.05, (1.0 - fp.x) + (1.0 - fp.y));
+      res = mix(res, diag, w * 0.88);
+    }
+  }
+
+  return res;
 }
 
 void main() {
-  // Procedural HD micro-texture detail (grass blades, rock strata, snow sparkle, sand grain)
-  float n1 = valueNoise(v_worldPos * 0.085);
-  float n2 = valueNoise(v_worldPos * 0.27);
-  float micro = (n1 * 0.65 + n2 * 0.35 - 0.5) * 0.22;
+  int biomeIdx = int(floor(v_biome + 0.5));
 
-  vec3 col = v_color + vec3(micro * 0.85, micro, micro * 0.65);
-
-  if (v_water > 0.5) {
-    float wave1 = sin(v_worldPos.x * 0.065 + u_timeSec * 2.4) * cos(v_worldPos.y * 0.09 - u_timeSec * 1.8);
-    float wave2 = sin((v_worldPos.x + v_worldPos.y) * 0.12 - u_timeSec * 3.1);
-    float crest = smoothstep(0.55, 0.95, wave1 * 0.6 + wave2 * 0.4);
-    col = v_color + vec3(0.04, 0.08, 0.12) * wave1 + vec3(0.28, 0.34, 0.38) * crest;
+  // Road / Donkey-Road / Waterway 3D ribbons (biome markers 20..22)
+  if (biomeIdx >= 20) {
+    vec3 roadCol = v_color;
+    if (biomeIdx == 21) {
+      // Paved Eselstraße cobblestones
+      float cobble = sin(v_worldPos.x * 0.65) * cos(v_worldPos.y * 0.65);
+      roadCol += vec3(0.05) * step(0.1, cobble);
+    } else if (biomeIdx == 22) {
+      // Waterway shimmer
+      float buoy = sin((v_worldPos.x + v_worldPos.y) * 0.25 - u_timeSec * 3.0);
+      roadCol += vec3(0.14) * smoothstep(0.6, 0.95, buoy);
+    } else {
+      // Tamped dirt road wheel tracks
+      float rut = sin(v_uv.x * 9.42) * 0.04;
+      roadCol += vec3(rut);
+    }
+    vec3 litRoad = clamp(roadCol * v_shade * v_shadow * v_fogVis, 0.0, 1.0);
+    outColor = vec4(litRoad, 1.0);
+    return;
   }
 
-  // Subtle triangle edge relief reminiscent of classic Blue Byte Gouraud facetting
-  float edgeDist = min(min(v_uv.x, 1.0 - v_uv.x), v_uv.y);
-  float facet = 0.97 + 0.03 * smoothstep(0.0, 0.15, edgeDist);
+  vec3 surfaceCol;
 
-  vec3 lit = clamp(col * v_shade * facet, 0.0, 1.0);
-  outColor = vec4(lit, 1.0);
+  if (u_originalXbrzMode == 1) {
+    // Map biome index into 4x4 sub-tile of clean-room 256x256 retro atlas or imported 256x256 TEX*.LBM
+    int bClamped = clamp(biomeIdx, 0, 10);
+    vec2 subUv = fract(v_uv * 1.35);
+    vec2 atlasUv;
+    if (u_origIsImportedTexLbm == 1) {
+      // Original TEX5/6/7.LBM stores 48x48 / 64x64 biome cells across 256x256 sheet
+      int cx = bClamped & 3;
+      int cy = (bClamped >> 2) & 3;
+      atlasUv = (vec2(float(cx), float(cy)) + subUv * 0.88 + 0.06) * 0.25;
+    } else {
+      int cx = bClamped & 3;
+      int cy = bClamped >> 2;
+      atlasUv = (vec2(float(cx), float(cy)) + subUv * 0.92 + 0.04) * 0.25;
+    }
+    // Quantize Gouraud shade into 16 authentic 1996 GOURAUD.DAT levels!
+    float qShade = floor(v_shade * 16.0 + 0.5) / 16.0;
+    surfaceCol = sampleOriginalXbrz(atlasUv) * qShade * v_shadow;
+  } else {
+    // HD Remaster Mode: trilinear 11-layer HD Biome Array + smooth vertex biome blending
+    float layer = float(clamp(biomeIdx, 0, 10));
+    vec2 hdUv = v_uv;
+    if (v_water > 0.5) {
+      hdUv += vec2(sin(u_timeSec * 0.35 + v_worldPos.y * 0.015), cos(u_timeSec * 0.28 + v_worldPos.x * 0.015)) * 0.06;
+    }
+    vec3 texSample = texture(u_hdBiomes, vec3(hdUv, layer)).rgb;
+    // Combine crisp HD texture detail with smooth vertex-feathered biome tint
+    vec3 blended = mix(texSample, v_color * (texSample / max(vec3(0.18), vec3(dot(texSample, vec3(0.333))))), 0.38);
+
+    if (v_water > 0.5) {
+      // Animated deep/shallow water waves + specular sun glints
+      float w1 = sin(v_worldPos.x * 0.062 + u_timeSec * 2.3) * cos(v_worldPos.y * 0.085 - u_timeSec * 1.7);
+      float w2 = sin((v_worldPos.x - v_worldPos.y) * 0.11 + u_timeSec * 2.9);
+      float glint = smoothstep(0.66, 0.97, w1 * 0.58 + w2 * 0.42);
+      blended += vec3(0.03, 0.07, 0.11) * w1 + vec3(0.26, 0.33, 0.39) * glint;
+
+      // Animated Shoreline Surf & Rolling White Foam (Uferbrandung!)
+      if (v_coastFoam > 0.04) {
+        float shoreDist = clamp(1.0 - v_coastFoam, 0.0, 1.0);
+        float surfPhase = fract(shoreDist * 2.4 - u_timeSec * 0.55 + sin(v_worldPos.x * 0.05) * 0.08);
+        float breaker1 = smoothstep(0.18, 0.04, abs(surfPhase - 0.25)) * smoothstep(0.05, 0.55, v_coastFoam);
+        float breaker2 = smoothstep(0.55, 0.96, v_coastFoam) * (0.65 + 0.35 * sin(u_timeSec * 3.6 + v_worldPos.x * 0.09));
+        float foam = clamp(breaker1 * 0.72 + breaker2 * 0.68, 0.0, 0.92);
+        blended = mix(blended, vec3(0.91, 0.96, 0.99), foam);
+      }
+    }
+
+    // Subtle Blue Byte Gouraud triangle facet highlight + cool ambient skylight in mountain drop-shadows
+    float minBary = min(min(v_bary.x, v_bary.y), v_bary.z);
+    float facet = 0.975 + 0.025 * smoothstep(0.0, 0.14, minBary);
+    vec3 shadowTint = mix(vec3(0.82, 0.88, 1.0), vec3(1.0), v_shadow);
+
+    surfaceCol = blended * v_shade * v_shadow * shadowTint * facet;
+  }
+
+  vec3 finalRgb = clamp(surfaceCol * v_fogVis, 0.0, 1.0);
+  outColor = vec4(finalRgb, 1.0);
 }
 `;
 
@@ -118,32 +288,23 @@ out float v_owner;
 void main() {
   vec2 sizePx = vec2(36.0, 46.0) * i_scale;
   if (i_kind > 2.5 && i_kind < 3.5) {
-    // Headquarters footprint
     sizePx = vec2(84.0, 76.0) * i_scale;
   } else if (i_kind > 3.5 && i_kind < 4.5) {
-    // Roaming critter footprint
     sizePx = vec2(18.0, 14.0) * i_scale;
   } else if (i_kind > 4.5 && i_kind < 5.5) {
-    // Granite boulder outcrop
     sizePx = vec2(30.0, 26.0) * i_scale;
   } else if (i_kind > 5.5 && i_kind < 6.5) {
-    // Building site overlay symbol centered on vertex
     sizePx = vec2(22.0, 22.0) * i_scale;
   } else if (i_kind > 6.5 && i_kind < 7.5) {
-    // Flag ware bundle
     sizePx = vec2(12.0, 10.0) * i_scale;
   } else if (i_kind > 7.5 && i_kind < 8.5) {
-    // Settler Carrier
     sizePx = vec2(20.0, 28.0) * i_scale;
   } else if (i_kind > 8.5 && i_kind < 9.5) {
-    // Pack Donkey
     sizePx = vec2(24.0, 22.0) * i_scale;
   } else if (i_kind > 9.5) {
-    // Rowboat on waterway
     sizePx = vec2(32.0, 20.0) * i_scale;
   }
 
-  // Anchor sprite bottom-center at hex node position (or center for building-site badges)
   float anchorShift = (i_kind > 5.5 && i_kind < 7.5) ? -0.15 : -0.85;
   vec2 offsetWorld = vec2(a_quad.x * sizePx.x * 0.5, (a_quad.y + anchorShift) * sizePx.y * 0.5);
   vec2 worldPt = i_worldPos + offsetWorld;
@@ -175,10 +336,9 @@ uniform float u_timeSec;
 out vec4 outColor;
 
 void main() {
-  vec2 p = v_local; // [-1..1, -1..1]
+  vec2 p = v_local;
 
   if (v_kind < 1.5) {
-    // Kind 1: Layered isometric conifer/deciduous tree with trunk + ground shadow
     if (p.y > 0.45 && abs(p.x) < 0.14) {
       outColor = vec4(0.36, 0.22, 0.11, 1.0);
       return;
@@ -196,7 +356,6 @@ void main() {
   }
 
   if (v_kind < 2.5) {
-    // Kind 2: Waving Settlers II road/HQ flag on wooden pole
     if (abs(p.x + 0.12) < 0.055 && p.y > -0.75 && p.y < 0.92) {
       outColor = vec4(0.58, 0.42, 0.22, 1.0);
       return;
@@ -212,20 +371,16 @@ void main() {
   }
 
   if (v_kind < 3.5) {
-    // Kind 3: Isometric Castle / Headquarters (stone base, timbered keep, shingled gable roof & banner)
-    // Isometric stone keep body
     if (abs(p.x) < 0.72 && p.y > -0.05 && p.y < 0.82) {
       float courses = step(0.15, fract(p.y * 9.0)) * 0.08;
       float sideShade = p.x < 0.0 ? 1.06 : 0.82;
       vec3 stone = vec3(0.68, 0.65, 0.59) * sideShade + courses;
-      // Timber framing / arched gate
       if (abs(p.x) < 0.16 && p.y > 0.35) {
         stone = vec3(0.28, 0.18, 0.10);
       }
       outColor = vec4(stone, 1.0);
       return;
     }
-    // Pitched red-tile (Roman) or slate-timber (Viking) roof
     float roofHalfW = 0.82 * ((p.y + 0.78) / 0.75);
     if (p.y >= -0.78 && p.y <= -0.03 && abs(p.x) <= roofHalfW) {
       vec3 roofBase = v_owner < 0.5 ? vec3(0.72, 0.25, 0.16) : vec3(0.27, 0.39, 0.52);
@@ -238,7 +393,6 @@ void main() {
   }
 
   if (v_kind < 4.5) {
-    // Kind 4: Animated wild forest critter (deer / rabbit silhouette)
     float body = length((p - vec2(0.0, 0.15)) * vec2(1.15, 1.8));
     float head = length((p - vec2(0.38, -0.18)) * vec2(1.9, 1.9));
     if (body < 0.72 || head < 0.52) {
@@ -250,7 +404,6 @@ void main() {
   }
 
   if (v_kind < 5.5) {
-    // Kind 5: Layered granite boulder outcrop
     float b1 = length((p - vec2(-0.18, 0.22)) * vec2(1.3, 1.6));
     float b2 = length((p - vec2(0.22, 0.28)) * vec2(1.5, 1.7));
     float b3 = length((p - vec2(0.0, -0.08)) * vec2(1.4, 1.5));
@@ -263,8 +416,6 @@ void main() {
   }
 
   if (v_kind < 6.5) {
-    // Kind 6: Authentic Settlers II Building-Site Overlay Symbols
-    // v_variant: 1=Flag, 2=Mine, 3=Hut, 4=House, 5=Castle, 6=Harbor
     if (v_variant < 1.5) {
       if (abs(p.x + 0.18) < 0.08 && abs(p.y) < 0.62) {
         outColor = vec4(0.95, 0.84, 0.35, 1.0);
@@ -309,7 +460,6 @@ void main() {
   }
 
   if (v_kind < 7.5) {
-    // Kind 7: Isometric Ware Bundle stacked at Flag slot
     if (abs(p.x) < 0.68 && abs(p.y) < 0.58) {
       vec3 wcol = mod(v_variant, 3.0) < 1.0
         ? vec3(0.76, 0.56, 0.28)
@@ -321,7 +471,6 @@ void main() {
   }
 
   if (v_kind < 8.5) {
-    // Kind 8: Settler Carrier with tunic in faction color + carried ware above arms
     float head = length((p - vec2(0.0, -0.52)) * vec2(2.2, 2.2));
     bool tunic = abs(p.x) < 0.34 && p.y >= -0.26 && p.y <= 0.45;
     float stride = sin(u_timeSec * 12.0) * 0.12;
@@ -347,7 +496,6 @@ void main() {
   }
 
   if (v_kind < 9.5) {
-    // Kind 9: Pack Donkey with saddlebags
     float body = length((p - vec2(0.0, 0.10)) * vec2(1.15, 1.8));
     float neck = length((p - vec2(0.42, -0.25)) * vec2(2.0, 1.6));
     bool ears = abs(p.x - 0.48) < 0.08 && p.y >= -0.68 && p.y <= -0.38;
@@ -362,7 +510,6 @@ void main() {
     discard;
   }
 
-  // Kind 10: Wooden Rowboat with oarsman on Waterway
   float hull = length((p - vec2(0.0, 0.22)) * vec2(0.95, 2.3));
   if (hull < 0.82 && p.y > -0.05) {
     outColor = vec4(vec3(0.52, 0.34, 0.18) * (1.0 - p.y * 0.2), 1.0);
@@ -381,6 +528,7 @@ export interface CanvasSampleStats {
   height: number;
   nonBlackRatio: number;
   distinctBuckets: number;
+  checksum: number;
 }
 
 export class WebGl2Renderer {
@@ -400,6 +548,13 @@ export class WebGl2Renderer {
   private readonly spriteQuadVbo: WebGLBuffer;
   private readonly spriteInstVbo: WebGLBuffer;
 
+  private readonly hdBiomeTexArray: WebGLTexture;
+  private readonly origIndexedTex: WebGLTexture;
+  private readonly origPaletteTex: WebGLTexture;
+  private origAtlas: OriginalIndexedAtlasData;
+  private origIsImportedLbm = false;
+  private originalXbrzMode = false;
+
   constructor(private readonly canvas: HTMLCanvasElement) {
     const gl = canvas.getContext("webgl2", {
       antialias: true,
@@ -413,49 +568,46 @@ export class WebGl2Renderer {
     this.terrainProg = compileProgram(gl, TERRAIN_VS, TERRAIN_FS);
     this.spriteProg = compileProgram(gl, SPRITE_VS, SPRITE_FS);
 
-    // Terrain VAO: 10 floats per vertex (40 bytes stride)
     const tVao = gl.createVertexArray()!;
     const tVbo = gl.createBuffer()!;
-    gl.bindVertexArray(tVao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, tVbo);
-    const stride = 10 * 4;
-    gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, stride, 0);
-    gl.enableVertexAttribArray(1);
-    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, stride, 2 * 4);
-    gl.enableVertexAttribArray(2);
-    gl.vertexAttribPointer(2, 1, gl.FLOAT, false, stride, 5 * 4);
-    gl.enableVertexAttribArray(3);
-    gl.vertexAttribPointer(3, 1, gl.FLOAT, false, stride, 6 * 4);
-    gl.enableVertexAttribArray(4);
-    gl.vertexAttribPointer(4, 1, gl.FLOAT, false, stride, 7 * 4);
-    gl.enableVertexAttribArray(5);
-    gl.vertexAttribPointer(5, 2, gl.FLOAT, false, stride, 8 * 4);
-    gl.bindVertexArray(null);
-
+    this.configureTerrainVertexLayout(tVao, tVbo);
     this.terrainVao = tVao;
     this.terrainVbo = tVbo;
 
-    // Road 3D ribbon VAO (same 10-float vertex layout)
     const rVao = gl.createVertexArray()!;
     const rVbo = gl.createBuffer()!;
-    gl.bindVertexArray(rVao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, rVbo);
-    gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, stride, 0);
-    gl.enableVertexAttribArray(1);
-    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, stride, 2 * 4);
-    gl.enableVertexAttribArray(2);
-    gl.vertexAttribPointer(2, 1, gl.FLOAT, false, stride, 5 * 4);
-    gl.enableVertexAttribArray(3);
-    gl.vertexAttribPointer(3, 1, gl.FLOAT, false, stride, 6 * 4);
-    gl.enableVertexAttribArray(4);
-    gl.vertexAttribPointer(4, 1, gl.FLOAT, false, stride, 7 * 4);
-    gl.enableVertexAttribArray(5);
-    gl.vertexAttribPointer(5, 2, gl.FLOAT, false, stride, 8 * 4);
-    gl.bindVertexArray(null);
+    this.configureTerrainVertexLayout(rVao, rVbo);
     this.roadVao = rVao;
     this.roadVbo = rVbo;
+
+    // Upload 11-layer HD procedural biome TEXTURE_2D_ARRAY
+    const hdTex = gl.createTexture()!;
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, hdTex);
+    const hdPixels = buildProceduralHdBiomeArray();
+    gl.texImage3D(
+      gl.TEXTURE_2D_ARRAY,
+      0,
+      gl.RGBA8,
+      BIOME_TEX_SIZE,
+      BIOME_TEX_SIZE,
+      BIOME_LAYER_COUNT,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      hdPixels
+    );
+    gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.REPEAT);
+    this.hdBiomeTexArray = hdTex;
+
+    // Upload clean-room 256-color indexed retro fallback + dynamic 256x1 CRNG palette texture
+    this.origIndexedTex = gl.createTexture()!;
+    this.origPaletteTex = gl.createTexture()!;
+    this.origAtlas = buildCleanRoomIndexedRetroAtlas();
+    this.uploadOriginalIndexedAtlas(this.origAtlas, false);
 
     // Sprite instanced VAO
     const sVao = gl.createVertexArray()!;
@@ -491,8 +643,103 @@ export class WebGl2Renderer {
     this.spriteInstVbo = sInst;
   }
 
+  private configureTerrainVertexLayout(vao: WebGLVertexArrayObject, vbo: WebGLBuffer): void {
+    const gl = this.gl;
+    const stride = TERRAIN_STRIDE_FLOATS * 4;
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, stride, 0); // a_pos
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, stride, 2 * 4); // a_color
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 1, gl.FLOAT, false, stride, 5 * 4); // a_shade
+    gl.enableVertexAttribArray(3);
+    gl.vertexAttribPointer(3, 1, gl.FLOAT, false, stride, 6 * 4); // a_shadow
+    gl.enableVertexAttribArray(4);
+    gl.vertexAttribPointer(4, 1, gl.FLOAT, false, stride, 7 * 4); // a_biome
+    gl.enableVertexAttribArray(5);
+    gl.vertexAttribPointer(5, 1, gl.FLOAT, false, stride, 8 * 4); // a_water
+    gl.enableVertexAttribArray(6);
+    gl.vertexAttribPointer(6, 1, gl.FLOAT, false, stride, 9 * 4); // a_coastFoam
+    gl.enableVertexAttribArray(7);
+    gl.vertexAttribPointer(7, 1, gl.FLOAT, false, stride, 10 * 4); // a_fogVis
+    gl.enableVertexAttribArray(8);
+    gl.vertexAttribPointer(8, 2, gl.FLOAT, false, stride, 11 * 4); // a_uv
+    gl.enableVertexAttribArray(9);
+    gl.vertexAttribPointer(9, 1, gl.FLOAT, false, stride, 13 * 4); // a_baryId
+    gl.bindVertexArray(null);
+  }
+
   public backendName(): string {
     return "webgl2";
+  }
+
+  public setOriginalXbrzMode(enabled: boolean): void {
+    this.originalXbrzMode = enabled;
+  }
+
+  public isOriginalXbrzMode(): boolean {
+    return this.originalXbrzMode;
+  }
+
+  public hasImportedOriginalTexture(): boolean {
+    return this.origIsImportedLbm;
+  }
+
+  /** Upload a locally imported `TEX5/6/7.LBM` indexed texture + `CRNG` palette cycling table to GPU! */
+  public uploadOriginalIndexedAtlas(
+    data: OriginalIndexedAtlasData,
+    fromImportedLbm: boolean
+  ): void {
+    const gl = this.gl;
+    this.origAtlas = data;
+    this.origIsImportedLbm = fromImportedLbm;
+
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.bindTexture(gl.TEXTURE_2D, this.origIndexedTex);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.R8,
+      data.width,
+      data.height,
+      0,
+      gl.RED,
+      gl.UNSIGNED_BYTE,
+      data.pixels
+    );
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+
+    this.refreshCycledPaletteTexture(0);
+  }
+
+  private refreshCycledPaletteTexture(timeSec: number): void {
+    const gl = this.gl;
+    const cycledRgba = evaluateCycledPaletteRgba(
+      this.origAtlas.basePaletteRgb,
+      this.origAtlas.cycleRanges,
+      timeSec
+    );
+    gl.bindTexture(gl.TEXTURE_2D, this.origPaletteTex);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA8,
+      256,
+      1,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      cycledRgba
+    );
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   }
 
   public resizeToDisplaySize(): { width: number; height: number } {
@@ -511,14 +758,14 @@ export class WebGl2Renderer {
     const gl = this.gl;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.terrainVbo);
     gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
-    this.terrainVertexCount = Math.floor(vertices.length / 10);
+    this.terrainVertexCount = Math.floor(vertices.length / TERRAIN_STRIDE_FLOATS);
   }
 
   public uploadRoads(vertices: Float32Array): void {
     const gl = this.gl;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.roadVbo);
     gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.DYNAMIC_DRAW);
-    this.roadVertexCount = Math.floor(vertices.length / 10);
+    this.roadVertexCount = Math.floor(vertices.length / TERRAIN_STRIDE_FLOATS);
   }
 
   public renderFrame(
@@ -534,13 +781,41 @@ export class WebGl2Renderer {
     gl.clearColor(0.05, 0.16, 0.31, 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
-    // 1. Draw Gouraud terrain mesh
+    if (this.originalXbrzMode) {
+      this.refreshCycledPaletteTexture(timeSec);
+    }
+
     if (this.terrainVertexCount > 0) {
       gl.useProgram(this.terrainProg);
       gl.uniform2f(gl.getUniformLocation(this.terrainProg, "u_camCenter"), camCenterX, camCenterY);
       gl.uniform1f(gl.getUniformLocation(this.terrainProg, "u_camZoom"), camZoom);
       gl.uniform2f(gl.getUniformLocation(this.terrainProg, "u_viewport"), viewportW, viewportH);
       gl.uniform1f(gl.getUniformLocation(this.terrainProg, "u_timeSec"), timeSec);
+      gl.uniform1i(
+        gl.getUniformLocation(this.terrainProg, "u_originalXbrzMode"),
+        this.originalXbrzMode ? 1 : 0
+      );
+      gl.uniform2f(
+        gl.getUniformLocation(this.terrainProg, "u_origAtlasSize"),
+        this.origAtlas.width,
+        this.origAtlas.height
+      );
+      gl.uniform1i(
+        gl.getUniformLocation(this.terrainProg, "u_origIsImportedTexLbm"),
+        this.origIsImportedLbm ? 1 : 0
+      );
+
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.hdBiomeTexArray);
+      gl.uniform1i(gl.getUniformLocation(this.terrainProg, "u_hdBiomes"), 0);
+
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.origIndexedTex);
+      gl.uniform1i(gl.getUniformLocation(this.terrainProg, "u_origIndexed"), 1);
+
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, this.origPaletteTex);
+      gl.uniform1i(gl.getUniformLocation(this.terrainProg, "u_origPalette"), 2);
 
       gl.bindVertexArray(this.terrainVao);
       gl.drawArrays(gl.TRIANGLES, 0, this.terrainVertexCount);
@@ -551,7 +826,6 @@ export class WebGl2Renderer {
       }
     }
 
-    // 2. Draw sub-tick interpolated isometric sprite instances
     const instanceCount = Math.floor(entities.length / 7);
     if (instanceCount > 0) {
       gl.useProgram(this.spriteProg);
@@ -581,6 +855,7 @@ export class WebGl2Renderer {
     gl.readPixels(x0, y0, sampleW, sampleH, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
 
     let nonBlack = 0;
+    let checksum = 2166136261 >>> 0;
     const buckets = new Set<number>();
     const total = sampleW * sampleH;
     for (let i = 0; i < pixels.length; i += 4) {
@@ -592,6 +867,9 @@ export class WebGl2Renderer {
       }
       const bucket = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4);
       buckets.add(bucket);
+      checksum = Math.imul(checksum ^ r, 16777619) >>> 0;
+      checksum = Math.imul(checksum ^ g, 16777619) >>> 0;
+      checksum = Math.imul(checksum ^ b, 16777619) >>> 0;
     }
 
     return {
@@ -599,11 +877,15 @@ export class WebGl2Renderer {
       height: h,
       nonBlackRatio: total > 0 ? nonBlack / total : 0,
       distinctBuckets: buckets.size,
+      checksum,
     };
   }
 
   public dispose(): void {
     const gl = this.gl;
+    gl.deleteTexture(this.hdBiomeTexArray);
+    gl.deleteTexture(this.origIndexedTex);
+    gl.deleteTexture(this.origPaletteTex);
     gl.deleteBuffer(this.terrainVbo);
     gl.deleteBuffer(this.roadVbo);
     gl.deleteBuffer(this.spriteQuadVbo);

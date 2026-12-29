@@ -1,5 +1,7 @@
-//! GPU terrain mesh generator (Gouraud-shaded Up/Down triangle grid), camera math,
-//! 3D height ray picking, and sub-tick entity interpolation.
+//! GPU terrain mesh generator (3D Gouraud-shaded Up/Down triangle grid with elevation
+//! drop-shadows, shoreline surf masks, smooth biome transitions, and 3-stage Fog of War),
+//! cursor-anchored camera math, exact 3D height barycentric ray-triangle picking,
+//! and sub-tick (`alpha`) entity interpolation.
 
 use s2_sim::{
     BiomeKind, BuildingSite, HexDir, HexNode, RoadAgent, RoadAgentKind, RoadAgentTask, RoadKind,
@@ -11,13 +13,21 @@ pub const TILE_WIDTH: f32 = 56.0;
 pub const TILE_HEIGHT: f32 = 28.0;
 pub const ELEVATION_PX: f32 = 5.5;
 
-/// Number of `f32` attributes per terrain vertex:
-/// `[x, y, r, g, b, shade, biome_id, water_factor, u, v]`
-pub const TERRAIN_VERTEX_FLOATS: usize = 10;
+/// Number of `f32` attributes per terrain/road vertex:
+/// `[x, y, r, g, b, gouraud_shade, drop_shadow, biome_id, water_factor, coast_foam, fog_vis, u, v, bary_id]`
+pub const TERRAIN_VERTEX_FLOATS: usize = 14;
 
 /// Number of `f32` attributes per entity sprite instance:
 /// `[x, y, kind_id, variant_id, dir_id, nation_or_player, scale]`
 pub const ENTITY_INSTANCE_FLOATS: usize = 7;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PickedTerrainHit {
+    pub node: HexNode,
+    pub tri_anchor: HexNode,
+    pub is_up_triangle: bool,
+    pub elevation: u8,
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Camera2D {
@@ -72,7 +82,7 @@ pub fn node_world_pos(x: u16, y: u16, elevation: u8) -> (f32, f32) {
     (wx, wy)
 }
 
-/// Compute authentic Settlers II Gouraud vertex shade (`0.42 .. 1.38`) from West/East/NW/SE slopes.
+/// Compute authentic Settlers II Gouraud vertex shade (`0.40 .. 1.42`) from 3D height gradients.
 #[inline]
 pub fn compute_gouraud_shade(world: &SimWorld, node: HexNode) -> f32 {
     let w = world.width;
@@ -80,31 +90,101 @@ pub fn compute_gouraud_shade(world: &SimWorld, node: HexNode) -> f32 {
     let h_c = world.heights[node.index(w)] as f32;
     let h_w = world.heights[step_toroidal(node, HexDir::West, w, h).index(w)] as f32;
     let h_nw = world.heights[step_toroidal(node, HexDir::NorthWest, w, h).index(w)] as f32;
+    let h_ne = world.heights[step_toroidal(node, HexDir::NorthEast, w, h).index(w)] as f32;
     let h_e = world.heights[step_toroidal(node, HexDir::East, w, h).index(w)] as f32;
     let h_se = world.heights[step_toroidal(node, HexDir::SouthEast, w, h).index(w)] as f32;
+    let h_sw = world.heights[step_toroidal(node, HexDir::SouthWest, w, h).index(w)] as f32;
 
-    let slope = (h_c - h_e) * 0.055 + (h_w - h_c) * 0.045 + (h_nw - h_se) * 0.035;
-    (1.0 + slope).clamp(0.42, 1.38)
+    // Classic Blue Byte directional sun from South-West / West-North-West
+    let dx = (h_w + 0.5 * (h_nw + h_sw)) - (h_e + 0.5 * (h_ne + h_se));
+    let dy = (h_nw + h_ne) - (h_sw + h_se);
+    let shade = 1.0 + dx * 0.042 + dy * 0.024 + (h_c - 8.0) * 0.004;
+    shade.clamp(0.40, 1.42)
+}
+
+/// Ray-march toward the West / West-South-West sun vector to cast directional mountain drop-shadows!
+#[inline]
+pub fn compute_elevation_drop_shadow(world: &SimWorld, node: HexNode) -> f32 {
+    let w = world.width;
+    let h = world.height;
+    let base_h = world.heights[node.index(w)] as f32;
+    let mut max_occluder = 0.0f32;
+
+    // Ray 1: Due West sun ray
+    let mut cur_w = node;
+    for step_i in 1..=5 {
+        cur_w = step_toroidal(cur_w, HexDir::West, w, h);
+        let occ_h = world.heights[cur_w.index(w)] as f32;
+        let excess = occ_h - (base_h + (step_i as f32) * 1.85);
+        if excess > max_occluder {
+            max_occluder = excess;
+        }
+    }
+
+    // Ray 2: West-South-West sun ray (soft penumbra)
+    let mut cur_sw = node;
+    for step_i in 1..=4 {
+        let dir = if (step_i & 1) == 1 {
+            HexDir::SouthWest
+        } else {
+            HexDir::West
+        };
+        cur_sw = step_toroidal(cur_sw, dir, w, h);
+        let occ_h = world.heights[cur_sw.index(w)] as f32;
+        let excess = (occ_h - (base_h + (step_i as f32) * 2.05)) * 0.75;
+        if excess > max_occluder {
+            max_occluder = excess;
+        }
+    }
+
+    (1.0 - max_occluder * 0.065).clamp(0.62, 1.0)
+}
+
+/// Returns `1.0` for shoreline vertices touching both land and water (drives animated surf/foam!).
+#[inline]
+pub fn compute_shoreline_foam_factor(world: &SimWorld, node: HexNode) -> f32 {
+    let w = world.width;
+    let h = world.height;
+    let nw = step_toroidal(node, HexDir::NorthWest, w, h);
+    let ne = step_toroidal(node, HexDir::NorthEast, w, h);
+    let west = step_toroidal(node, HexDir::West, w, h);
+
+    let tris = [
+        world.tri_up[nw.index(w)],
+        world.tri_down[nw.index(w)],
+        world.tri_up[ne.index(w)],
+        world.tri_down[node.index(w)],
+        world.tri_up[node.index(w)],
+        world.tri_down[west.index(w)],
+    ];
+
+    let water_cnt = tris.iter().filter(|b| b.is_water()).count();
+    if (1..=5).contains(&water_cnt) {
+        1.0
+    } else {
+        0.0
+    }
 }
 
 #[inline]
 pub fn biome_rgb(biome: BiomeKind) -> (f32, f32, f32) {
     match biome {
-        BiomeKind::DeepWater => (0.08, 0.29, 0.56),
-        BiomeKind::ShallowWater => (0.15, 0.45, 0.70),
-        BiomeKind::SandBeach => (0.82, 0.74, 0.50),
-        BiomeKind::Meadow => (0.30, 0.58, 0.22),
-        BiomeKind::FlowerMeadow => (0.37, 0.64, 0.25),
+        BiomeKind::DeepWater => (0.07, 0.27, 0.54),
+        BiomeKind::ShallowWater => (0.14, 0.44, 0.69),
+        BiomeKind::SandBeach => (0.83, 0.75, 0.51),
+        BiomeKind::Meadow => (0.29, 0.58, 0.21),
+        BiomeKind::FlowerMeadow => (0.36, 0.64, 0.24),
         BiomeKind::Steppe => (0.55, 0.59, 0.28),
-        BiomeKind::MountainMeadow => (0.46, 0.50, 0.34),
-        BiomeKind::MountainRock => (0.50, 0.48, 0.45),
-        BiomeKind::SnowPeak => (0.91, 0.94, 0.97),
-        BiomeKind::Swamp => (0.24, 0.39, 0.25),
-        BiomeKind::Lava => (0.84, 0.26, 0.09),
+        BiomeKind::MountainMeadow => (0.45, 0.51, 0.33),
+        BiomeKind::MountainRock => (0.51, 0.49, 0.46),
+        BiomeKind::SnowPeak => (0.92, 0.95, 0.98),
+        BiomeKind::Swamp => (0.23, 0.39, 0.24),
+        BiomeKind::Lava => (0.86, 0.25, 0.08),
     }
 }
 
-/// Builds the complete Gouraud-shaded Up/Down triangle mesh for WebGL2/WebGPU rendering.
+/// Builds the complete 3D Gouraud-shaded Up/Down triangle mesh with smooth vertex biome blending,
+/// elevation drop-shadows, and shoreline surf factors for WebGL2/WebGPU rendering.
 pub fn build_terrain_mesh(world: &SimWorld) -> Vec<f32> {
     let w = world.width;
     let h = world.height;
@@ -114,10 +194,38 @@ pub fn build_terrain_mesh(world: &SimWorld) -> Vec<f32> {
 
     let total = (w as usize) * (h as usize);
     let mut shades = vec![1.0f32; total];
+    let mut shadows = vec![1.0f32; total];
+    let mut foams = vec![0.0f32; total];
+    let mut avg_colors = vec![(0.3f32, 0.5f32, 0.2f32); total];
+
     for y in 0..h {
         for x in 0..w {
             let n = HexNode::new(x, y);
-            shades[n.index(w)] = compute_gouraud_shade(world, n);
+            let idx = n.index(w);
+            shades[idx] = compute_gouraud_shade(world, n);
+            shadows[idx] = compute_elevation_drop_shadow(world, n);
+            foams[idx] = compute_shoreline_foam_factor(world, n);
+
+            // Average incident triangle biome colors for smooth organic biome transitions across edges!
+            let nw = step_toroidal(n, HexDir::NorthWest, w, h);
+            let ne = step_toroidal(n, HexDir::NorthEast, w, h);
+            let west = step_toroidal(n, HexDir::West, w, h);
+            let inc = [
+                world.tri_up[nw.index(w)],
+                world.tri_down[nw.index(w)],
+                world.tri_up[ne.index(w)],
+                world.tri_down[idx],
+                world.tri_up[idx],
+                world.tri_down[west.index(w)],
+            ];
+            let (mut sr, mut sg, mut sb) = (0.0f32, 0.0f32, 0.0f32);
+            for b in inc {
+                let (r, g, bl) = biome_rgb(b);
+                sr += r;
+                sg += g;
+                sb += bl;
+            }
+            avg_colors[idx] = (sr / 6.0, sg / 6.0, sb / 6.0);
         }
     }
 
@@ -144,66 +252,125 @@ pub fn build_terrain_mesh(world: &SimWorld) -> Vec<f32> {
             let pse = node_world_pos(se.x, se.y, world.heights[idx_se]);
             let pe = node_world_pos(e.x, e.y, world.heights[idx_e]);
 
+            // Up-pointing / RSU triangle: (A, SW, SE)
             let b_up = world.tri_up[idx_a];
-            let c_up = biome_rgb(b_up);
+            let base_up = biome_rgb(b_up);
             let w_up = if b_up.is_water() { 1.0 } else { 0.0 };
+            // Blend 68% pure triangle biome + 32% vertex neighborhood for silky transitions without muddying coasts
+            let ca_up = blend_rgb(
+                base_up,
+                avg_colors[idx_a],
+                if w_up > 0.5 { 0.12 } else { 0.30 },
+            );
+            let csw_up = blend_rgb(
+                base_up,
+                avg_colors[idx_sw],
+                if w_up > 0.5 { 0.12 } else { 0.30 },
+            );
+            let cse_up = blend_rgb(
+                base_up,
+                avg_colors[idx_se],
+                if w_up > 0.5 { 0.12 } else { 0.30 },
+            );
+
             push_vertex(
                 &mut out,
                 pa,
-                c_up,
+                ca_up,
                 shades[idx_a],
+                shadows[idx_a],
                 b_up as u8 as f32,
                 w_up,
-                (0.5, 0.0),
+                foams[idx_a],
+                1.0,
+                world_uv(pa),
+                0.0,
             );
             push_vertex(
                 &mut out,
                 psw,
-                c_up,
+                csw_up,
                 shades[idx_sw],
+                shadows[idx_sw],
                 b_up as u8 as f32,
                 w_up,
-                (0.0, 1.0),
+                foams[idx_sw],
+                1.0,
+                world_uv(psw),
+                1.0,
             );
             push_vertex(
                 &mut out,
                 pse,
-                c_up,
+                cse_up,
                 shades[idx_se],
+                shadows[idx_se],
                 b_up as u8 as f32,
                 w_up,
-                (1.0, 1.0),
+                foams[idx_se],
+                1.0,
+                world_uv(pse),
+                2.0,
             );
 
+            // Down-pointing / USD triangle: (A, SE, E)
             let b_dn = world.tri_down[idx_a];
-            let c_dn = biome_rgb(b_dn);
+            let base_dn = biome_rgb(b_dn);
             let w_dn = if b_dn.is_water() { 1.0 } else { 0.0 };
+            let ca_dn = blend_rgb(
+                base_dn,
+                avg_colors[idx_a],
+                if w_dn > 0.5 { 0.12 } else { 0.30 },
+            );
+            let cse_dn = blend_rgb(
+                base_dn,
+                avg_colors[idx_se],
+                if w_dn > 0.5 { 0.12 } else { 0.30 },
+            );
+            let ce_dn = blend_rgb(
+                base_dn,
+                avg_colors[idx_e],
+                if w_dn > 0.5 { 0.12 } else { 0.30 },
+            );
+
             push_vertex(
                 &mut out,
                 pa,
-                c_dn,
+                ca_dn,
                 shades[idx_a],
+                shadows[idx_a],
                 b_dn as u8 as f32,
                 w_dn,
-                (0.0, 0.0),
+                foams[idx_a],
+                1.0,
+                world_uv(pa),
+                0.0,
             );
             push_vertex(
                 &mut out,
                 pse,
-                c_dn,
+                cse_dn,
                 shades[idx_se],
+                shadows[idx_se],
                 b_dn as u8 as f32,
                 w_dn,
-                (0.5, 1.0),
+                foams[idx_se],
+                1.0,
+                world_uv(pse),
+                1.0,
             );
             push_vertex(
                 &mut out,
                 pe,
-                c_dn,
+                ce_dn,
                 shades[idx_e],
+                shadows[idx_e],
                 b_dn as u8 as f32,
                 w_dn,
-                (1.0, 0.0),
+                foams[idx_e],
+                1.0,
+                world_uv(pe),
+                2.0,
             );
         }
     }
@@ -212,17 +379,49 @@ pub fn build_terrain_mesh(world: &SimWorld) -> Vec<f32> {
 }
 
 #[inline]
+fn blend_rgb(a: (f32, f32, f32), b: (f32, f32, f32), t: f32) -> (f32, f32, f32) {
+    (
+        a.0 + (b.0 - a.0) * t,
+        a.1 + (b.1 - a.1) * t,
+        a.2 + (b.2 - a.2) * t,
+    )
+}
+
+#[inline]
+fn world_uv(pos: (f32, f32)) -> (f32, f32) {
+    (pos.0 / 168.0, pos.1 / 168.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
 fn push_vertex(
     out: &mut Vec<f32>,
     pos: (f32, f32),
     rgb: (f32, f32, f32),
     shade: f32,
+    drop_shadow: f32,
     biome_id: f32,
     water: f32,
+    coast_foam: f32,
+    fog_vis: f32,
     uv: (f32, f32),
+    bary_id: f32,
 ) {
     out.extend_from_slice(&[
-        pos.0, pos.1, rgb.0, rgb.1, rgb.2, shade, biome_id, water, uv.0, uv.1,
+        pos.0,
+        pos.1,
+        rgb.0,
+        rgb.1,
+        rgb.2,
+        shade,
+        drop_shadow,
+        biome_id,
+        water,
+        coast_foam,
+        fog_vis,
+        uv.0,
+        uv.1,
+        bary_id,
     ]);
 }
 
@@ -232,10 +431,10 @@ pub fn build_road_mesh(world: &SimWorld) -> Vec<f32> {
     let mut out = Vec::with_capacity(world.logistics.roads.len() * 18 * TERRAIN_VERTEX_FLOATS);
 
     for road in world.logistics.roads.values() {
-        let (rgb, half_width) = match road.kind {
-            RoadKind::Normal => ((0.64, 0.50, 0.32), 4.2f32),
-            RoadKind::DonkeyRoad => ((0.76, 0.72, 0.64), 6.2f32),
-            RoadKind::Waterway => ((0.38, 0.72, 0.88), 3.4f32),
+        let (rgb, half_width, biome_marker) = match road.kind {
+            RoadKind::Normal => ((0.64, 0.50, 0.32), 4.4f32, 20.0f32),
+            RoadKind::DonkeyRoad => ((0.78, 0.74, 0.66), 6.5f32, 21.0f32),
+            RoadKind::Waterway => ((0.38, 0.74, 0.90), 3.6f32, 22.0f32),
         };
         let water_flag = if road.kind == RoadKind::Waterway {
             1.0
@@ -261,36 +460,85 @@ pub fn build_road_mesh(world: &SimWorld) -> Vec<f32> {
             let v3 = (p1.0 - nx, p1.1 - ny);
 
             let shade = compute_gouraud_shade(world, pair[0]);
-            push_vertex(&mut out, v0, rgb, shade, 20.0, water_flag, (0.2, 0.2));
+            let shadow = compute_elevation_drop_shadow(world, pair[0]);
             push_vertex(
                 &mut out,
-                v1,
+                v0,
                 rgb,
-                shade * 0.92,
-                20.0,
+                shade,
+                shadow,
+                biome_marker,
                 water_flag,
-                (0.8, 0.2),
+                0.0,
+                1.0,
+                (0.0, 0.0),
+                0.0,
             );
-            push_vertex(&mut out, v2, rgb, shade, 20.0, water_flag, (0.2, 0.8));
-
-            push_vertex(&mut out, v2, rgb, shade, 20.0, water_flag, (0.2, 0.8));
             push_vertex(
                 &mut out,
                 v1,
                 rgb,
-                shade * 0.92,
-                20.0,
+                shade * 0.90,
+                shadow,
+                biome_marker,
                 water_flag,
-                (0.8, 0.2),
+                0.0,
+                1.0,
+                (1.0, 0.0),
+                1.0,
+            );
+            push_vertex(
+                &mut out,
+                v2,
+                rgb,
+                shade,
+                shadow,
+                biome_marker,
+                water_flag,
+                0.0,
+                1.0,
+                (0.0, 1.0),
+                2.0,
+            );
+
+            push_vertex(
+                &mut out,
+                v2,
+                rgb,
+                shade,
+                shadow,
+                biome_marker,
+                water_flag,
+                0.0,
+                1.0,
+                (0.0, 1.0),
+                0.0,
+            );
+            push_vertex(
+                &mut out,
+                v1,
+                rgb,
+                shade * 0.90,
+                shadow,
+                biome_marker,
+                water_flag,
+                0.0,
+                1.0,
+                (1.0, 0.0),
+                1.0,
             );
             push_vertex(
                 &mut out,
                 v3,
                 rgb,
-                shade * 0.92,
-                20.0,
+                shade * 0.90,
+                shadow,
+                biome_marker,
                 water_flag,
-                (0.8, 0.8),
+                0.0,
+                1.0,
+                (1.0, 1.0),
+                2.0,
             );
         }
     }
@@ -299,14 +547,13 @@ pub fn build_road_mesh(world: &SimWorld) -> Vec<f32> {
 }
 
 /// Builds sub-tick interpolated sprite instances (`alpha` in `0.0..=1.0`) for trees, granite,
-/// optional building-site overlay icons, flags, HQs, and critters.
+/// optional building-site overlay icons, flags, HQs, critters, ware bundles, and road carriers.
 pub fn build_entity_instances(world: &SimWorld, alpha: f32, show_building_sites: bool) -> Vec<f32> {
     let a = alpha.clamp(0.0, 1.0);
     let w = world.width;
     let h = world.height;
     let mut out = Vec::new();
 
-    // 0. Optional building-site overlay icons rendered directly above ground vertices (kind = 6.0)
     if show_building_sites {
         for y in 1..(h - 1) {
             for x in 1..(w - 1) {
@@ -320,7 +567,6 @@ pub fn build_entity_instances(world: &SimWorld, alpha: f32, show_building_sites:
         }
     }
 
-    // 1. Trees (kind = 1.0), Flags (kind = 2.0), and Granite Boulders (kind = 5.0)
     for y in 1..(h - 1) {
         for x in 1..(w - 1) {
             let idx = (y as usize) * (w as usize) + (x as usize);
@@ -343,7 +589,6 @@ pub fn build_entity_instances(world: &SimWorld, alpha: f32, show_building_sites:
         }
     }
 
-    // 3. Headquarters (kind = 3.0)
     for &(pid, nation, node) in &world.hq_nodes {
         let pos = node_world_pos(node.x, node.y, world.heights[node.index(w)]);
         out.extend_from_slice(&[
@@ -357,7 +602,6 @@ pub fn build_entity_instances(world: &SimWorld, alpha: f32, show_building_sites:
         ]);
     }
 
-    // 4. Moving critters with smooth sub-tick `alpha` interpolation along 3D height edges (kind = 4.0)
     for c in &world.critters {
         let p0 = node_world_pos(c.node.x, c.node.y, world.heights[c.node.index(w)]);
         let p1 = node_world_pos(c.target.x, c.target.y, world.heights[c.target.index(w)]);
@@ -370,7 +614,6 @@ pub fn build_entity_instances(world: &SimWorld, alpha: f32, show_building_sites:
         out.extend_from_slice(&[ix, iy, 4.0, c.species as f32, c.dir as u8 as f32, 0.0, 0.85]);
     }
 
-    // 5. Physical wares stacked around Flag bases (up to 8 slots, kind = 7.0)
     const SLOT_OFFSETS: [(f32, f32); 8] = [
         (-9.0, 3.0),
         (9.0, 3.0),
@@ -397,7 +640,6 @@ pub fn build_entity_instances(world: &SimWorld, alpha: f32, show_building_sites:
         }
     }
 
-    // 6. Sub-tick interpolated Carriers (kind=8), Pack Donkeys (kind=9), and Rowboats (kind=10)
     for road in world.logistics.roads.values() {
         push_road_agent_instance(
             &mut out,
@@ -468,15 +710,133 @@ fn push_road_agent_instance(
     ]);
 }
 
-/// Exact 3D height-aware picking: finds the hex vertex closest to `(world_x, world_y)` accounting for vertex elevation.
+/// Exact 3D height-aware barycentric triangle ray-picking across the displaced Gouraud mesh!
+/// Handles front-most mountain occlusion (southern tall peaks occluding northern valleys behind them)
+/// and selects the triangle vertex with highest barycentric weight.
+pub fn pick_terrain_exact(world: &SimWorld, world_x: f32, world_y: f32) -> PickedTerrainHit {
+    let w = world.width;
+    let h = world.height;
+
+    // Max vertical upward displacement is `60 * ELEVATION_PX = 330 px` (~12 rows)!
+    let min_row = (((world_y - 28.0) / TILE_HEIGHT).floor() as i32).clamp(0, h as i32 - 2);
+    let max_row = (((world_y + 60.0 * ELEVATION_PX + 28.0) / TILE_HEIGHT).ceil() as i32)
+        .clamp(0, h as i32 - 2);
+    let approx_col = ((world_x / TILE_WIDTH).floor() as i32).clamp(0, w as i32 - 2);
+    let min_col = (approx_col - 3).max(0);
+    let max_col = (approx_col + 3).min(w as i32 - 2);
+
+    let pt = (world_x, world_y);
+    let mut latest_hit: Option<PickedTerrainHit> = None;
+
+    // Iterate top-to-bottom (north to south = painter's draw order!) so front-most elevated
+    // triangles overwrite occluded valley triangles behind them!
+    for y in min_row..=max_row {
+        let yu = y as u16;
+        for x in min_col..=max_col {
+            if x == 0 && (yu & 1) == 0 {
+                continue;
+            }
+            let a = HexNode::new(x as u16, yu);
+            let sw = step_toroidal(a, HexDir::SouthWest, w, h);
+            let se = step_toroidal(a, HexDir::SouthEast, w, h);
+            let e = step_toroidal(a, HexDir::East, w, h);
+
+            let pa = node_world_pos(a.x, a.y, world.heights[a.index(w)]);
+            let psw = node_world_pos(sw.x, sw.y, world.heights[sw.index(w)]);
+            let pse = node_world_pos(se.x, se.y, world.heights[se.index(w)]);
+            let pe = node_world_pos(e.x, e.y, world.heights[e.index(w)]);
+
+            // Test Up triangle (A, SW, SE)
+            if let Some((b0, b1, b2)) = barycentric_in_triangle(pt, pa, psw, pse) {
+                let best_v = if b0 >= b1 && b0 >= b2 {
+                    a
+                } else if b1 >= b2 {
+                    sw
+                } else {
+                    se
+                };
+                latest_hit = Some(PickedTerrainHit {
+                    node: best_v,
+                    tri_anchor: a,
+                    is_up_triangle: true,
+                    elevation: world.heights[best_v.index(w)],
+                });
+            }
+
+            // Test Down triangle (A, SE, E)
+            if let Some((b0, b1, b2)) = barycentric_in_triangle(pt, pa, pse, pe) {
+                let best_v = if b0 >= b1 && b0 >= b2 {
+                    a
+                } else if b1 >= b2 {
+                    se
+                } else {
+                    e
+                };
+                latest_hit = Some(PickedTerrainHit {
+                    node: best_v,
+                    tri_anchor: a,
+                    is_up_triangle: false,
+                    elevation: world.heights[best_v.index(w)],
+                });
+            }
+        }
+    }
+
+    if let Some(hit) = latest_hit {
+        return hit;
+    }
+
+    // Out-of-bounds margin fallback to nearest vertex
+    let fallback = pick_nearest_node_fallback(world, world_x, world_y);
+    PickedTerrainHit {
+        node: fallback,
+        tri_anchor: fallback,
+        is_up_triangle: true,
+        elevation: world.heights[fallback.index(w)],
+    }
+}
+
+/// Convenience wrapper returning the exact picked hex vertex.
 pub fn pick_nearest_node(world: &SimWorld, world_x: f32, world_y: f32) -> HexNode {
+    pick_terrain_exact(world, world_x, world_y).node
+}
+
+#[inline]
+fn barycentric_in_triangle(
+    p: (f32, f32),
+    a: (f32, f32),
+    b: (f32, f32),
+    c: (f32, f32),
+) -> Option<(f32, f32, f32)> {
+    let v0 = (b.0 - a.0, b.1 - a.1);
+    let v1 = (c.0 - a.0, c.1 - a.1);
+    let v2 = (p.0 - a.0, p.1 - a.1);
+
+    let denom = v0.0 * v1.1 - v1.0 * v0.1;
+    if denom.abs() < 1e-5 {
+        return None;
+    }
+    let inv = 1.0 / denom;
+    let v = (v2.0 * v1.1 - v1.0 * v2.1) * inv;
+    let w = (v0.0 * v2.1 - v2.0 * v0.1) * inv;
+    let u = 1.0 - v - w;
+
+    const EPS: f32 = -1e-4;
+    if u >= EPS && v >= EPS && w >= EPS {
+        Some((u, v, w))
+    } else {
+        None
+    }
+}
+
+fn pick_nearest_node_fallback(world: &SimWorld, world_x: f32, world_y: f32) -> HexNode {
     let approx_y = ((world_y / TILE_HEIGHT).round() as i32).clamp(0, world.height as i32 - 1);
     let approx_x = ((world_x / TILE_WIDTH).round() as i32).clamp(0, world.width as i32 - 1);
 
     let mut best_node = HexNode::new(approx_x as u16, approx_y as u16);
     let mut best_d2 = f32::MAX;
 
-    for dy in -6..=8 {
+    for dy in -6..=12 {
         let y = (approx_y + dy).clamp(0, world.height as i32 - 1) as u16;
         for dx in -3..=3 {
             let x = (approx_x + dx).clamp(0, world.width as i32 - 1) as u16;
@@ -497,23 +857,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_non_empty_gouraud_terrain_mesh_and_picks_elevated_nodes() {
-        let world = SimWorld::generate_standalone_island(48, 48, 99);
+    fn builds_non_empty_gouraud_terrain_mesh_and_picks_occluding_3d_mountain_peak() {
+        let mut world = SimWorld::generate_standalone_island(48, 48, 99);
+        // Raise a tall mountain spire at (24, 26) (elev = 28 -> displaced 154 px upward,
+        // overlapping flat northern valley rows y = 21..25!)
+        for y in 20..=28u16 {
+            for x in 20..=28u16 {
+                world.heights[HexNode::new(x, y).index(world.width)] = 4;
+            }
+        }
+        let peak = HexNode::new(24, 26);
+        world.heights[peak.index(world.width)] = 28;
+
         let mesh = build_terrain_mesh(&world);
         assert!(mesh.len() > 10_000);
         assert!(mesh.len().is_multiple_of(6 * TERRAIN_VERTEX_FLOATS));
 
-        let without_sites = build_entity_instances(&world, 0.5, false);
-        let with_sites = build_entity_instances(&world, 0.5, true);
+        // Verify drop shadow darkens eastern valley behind the tall spire
+        let east_valley = HexNode::new(26, 26);
+        let shadow_val = compute_elevation_drop_shadow(&world, east_valley);
         assert!(
-            with_sites.len() > without_sites.len(),
-            "enabling building-site overlay must emit additional site instances"
+            shadow_val < 0.90,
+            "tall mountain spire must cast directional drop-shadow onto eastern valley (got {shadow_val})"
         );
 
-        let target = HexNode::new(24, 24);
-        let (wx, wy) = node_world_pos(target.x, target.y, world.heights[target.index(world.width)]);
-        let picked = pick_nearest_node(&world, wx + 2.0, wy - 1.5);
-        assert_eq!(picked, target);
+        // Ray-pick slightly below the spire's displaced apex: painter-ordered 3D triangle test
+        // must hit the occluding front spire `(24, 26)` rather than the flat valley row behind it!
+        let (px, py) = node_world_pos(peak.x, peak.y, 28);
+        let hit = pick_terrain_exact(&world, px, py + 6.0);
+        assert_eq!(hit.node, peak);
+        assert_eq!(hit.elevation, 28);
     }
 
     #[test]

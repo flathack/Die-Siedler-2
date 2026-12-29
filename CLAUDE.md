@@ -38,10 +38,11 @@ npm --prefix web test
   - Schreibe niemals lokale Benutzer- oder Installationspfade in Code, Tests, Commit-Messages oder Markdown-Dateien.
   - Lege niemals `.WLD`, `.SWD`, `.LST`, `.BOB`, `.LBM`, `.BBM`, `.DAT`, `.IDX`, `.RTX`, `.GER`, `.EXE`, `.SAM` oder `.SNG`-Dateien im Workspace ab.
 
-## GitHub-Arbeitsablauf (Roadmap #60–#74)
+## GitHub-Arbeitsablauf & Multi-Contributor-Schutz (Roadmap #60–#74)
 
-1. Issue auswählen und sofort `--add-assignee flathack` setzen.
-2. Vollständige Funktionalität in Rust + WASM + Web ohne Platzhalter implementieren.
-3. Passende Unit-/Integrationstests in Rust und E2E-Tests in `web/tests/` ergänzen.
-4. Komplette Prüfkette (`hygiene-check`, `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`, `build-web.sh`, `npm --prefix web test`) ausführen.
-5. Auf `origin/main` committen & pushen und erst danach das GitHub-Issue schließen.
+1. Offene Issues & offene PRs prüfen (`gh issue list --state open --json number,title,assignees`, `gh pr list --state open`). **Keinesfalls** ein Issue bearbeiten, das bereits einem anderen Contributor zugewiesen ist!
+2. Freies Issue (`assignees: []`) mit erfüllten Abhängigkeiten wählen, sofort `--add-assignee flathack` setzen und Zuweisung gegen Race-Conditions verifizieren.
+3. Vollständige Funktionalität in Rust + WASM + Web ohne Platzhalter implementieren.
+4. Passende Unit-/Integrationstests in Rust und E2E-Tests in `web/tests/` ergänzen.
+5. Komplette Prüfkette (`hygiene-check`, `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`, `build-web.sh`, `npm --prefix web test`) ausführen.
+6. `git pull --rebase origin main` ausführen, auf `origin/main` committen & pushen und erst danach das GitHub-Issue schließen.

@@ -1,7 +1,9 @@
 import { LocalAssetManifest, LocalGoldAssetStore } from "./asset-store";
+import { CycleRangeSpec } from "./hd-terrain-textures";
 import initWasm, {
   WasmGameEngine,
   wasm_build_clean_wld_sample,
+  wasm_decode_iff_indexed_atlas,
   wasm_golden_10k_hash_hex,
   wasm_inspect_asset_bytes,
   wasm_run_10k_determinism_benchmark_hex,
@@ -35,6 +37,10 @@ export interface S2DebugApi {
   rendererBackend: () => string;
   graphicsMode: () => GraphicsMode;
   toggleGraphicsMode: () => GraphicsMode;
+  renderAtTime: (timeSec: number) => CanvasSampleStats;
+  zoomAtCursor: (screenX: number, screenY: number, factor: number) => Float32Array;
+  pickScreenNode: (screenX: number, screenY: number) => Uint16Array;
+  uploadOriginalLbm: (lbmBytes: Uint8Array) => boolean;
   showBuildingSites: () => boolean;
   toggleBuildingSites: () => boolean;
   siteSummary: () => SiteSummary;
@@ -143,7 +149,48 @@ async function bootstrap(): Promise<void> {
     } else {
       hudAssets.textContent = "Assets: Standalone";
     }
+
+    // If an original TEX5/6/7.LBM texture sheet exists in IndexedDB, decode & upload it to GPU!
+    if (!renderer.hasImportedOriginalTexture()) {
+      for (const cand of ["GFX/TEXTURES/TEX5.LBM", "TEX5.LBM", "GFX/TEXTURES/TEX6.LBM", "GFX/TEXTURES/TEX7.LBM"]) {
+        const texBytes = await assetStore.loadAssetBytes(cand);
+        if (texBytes) {
+          tryUploadDecodedLbm(texBytes);
+          break;
+        }
+      }
+    }
     return manifest;
+  };
+
+  const tryUploadDecodedLbm = (lbmBytes: Uint8Array): boolean => {
+    try {
+      const decoded = wasm_decode_iff_indexed_atlas(lbmBytes);
+      const rawRanges = decoded.cycle_ranges();
+      const cycleRanges: CycleRangeSpec[] = [];
+      for (let i = 0; i + 3 < rawRanges.length; i += 4) {
+        cycleRanges.push({
+          low: rawRanges[i],
+          high: rawRanges[i + 1],
+          rate: rawRanges[i + 2],
+          flags: rawRanges[i + 3],
+        });
+      }
+      renderer.uploadOriginalIndexedAtlas(
+        {
+          width: decoded.width(),
+          height: decoded.height(),
+          pixels: decoded.pixels(),
+          basePaletteRgb: decoded.palette_rgb(),
+          cycleRanges,
+        },
+        true
+      );
+      decoded.free();
+      return true;
+    } catch {
+      return false;
+    }
   };
 
   await refreshManifestUi();
@@ -189,8 +236,10 @@ async function bootstrap(): Promise<void> {
 
   btnGfxMode.addEventListener("click", () => {
     gfxMode = gfxMode === "hd" ? "original-xbrz" : "hd";
+    renderer.setOriginalXbrzMode(gfxMode === "original-xbrz");
     btnGfxMode.textContent =
       gfxMode === "hd" ? "Grafik: HD Remaster" : "Grafik: Original 1.51 (xBRZ)";
+    renderNow(0, performance.now() * 0.001);
   });
 
   folderInput.addEventListener("change", async () => {
@@ -307,6 +356,17 @@ async function bootstrap(): Promise<void> {
       btnGfxMode.click();
       return gfxMode;
     },
+    renderAtTime: (timeSec: number) => {
+      renderNow(0, timeSec);
+      return renderer.sampleCanvasStats();
+    },
+    zoomAtCursor: (screenX: number, screenY: number, factor: number) => {
+      engine.zoom_at_cursor(screenX, screenY, factor);
+      renderNow(0, performance.now() * 0.001);
+      return engine.camera_state();
+    },
+    pickScreenNode: (screenX: number, screenY: number) => engine.pick_screen_node(screenX, screenY),
+    uploadOriginalLbm: (lbmBytes: Uint8Array) => tryUploadDecodedLbm(lbmBytes),
     showBuildingSites: () => engine.show_building_sites(),
     toggleBuildingSites: () => {
       setBuildingSitesVisible(!showSites);

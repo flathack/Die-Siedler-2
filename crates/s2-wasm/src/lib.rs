@@ -8,7 +8,7 @@ use s2_formats::{
 };
 use s2_render::{
     Camera2D, build_entity_instances, build_road_mesh, build_terrain_mesh, node_world_pos,
-    pick_nearest_node,
+    pick_terrain_exact,
 };
 use s2_sim::{
     BuildingSite, GOLDEN_10K_STATE_HASH, HexDir, HexNode, RoadKind, SIM_TICK_MS, SimWorld,
@@ -201,11 +201,11 @@ impl WasmGameEngine {
 
     pub fn pick_screen_node(&self, screen_x: f32, screen_y: f32) -> Uint16Array {
         let (wx, wy) = self.camera.screen_to_world(screen_x, screen_y);
-        let node = pick_nearest_node(&self.world, wx, wy);
-        let idx = node.index(self.world.width);
-        let elev = self.world.heights[idx] as u16;
+        let hit = pick_terrain_exact(&self.world, wx, wy);
+        let idx = hit.node.index(self.world.width);
         let site = self.world.building_sites[idx] as u16;
-        Uint16Array::from([node.x, node.y, elev, site].as_slice())
+        let is_up = u16::from(hit.is_up_triangle);
+        Uint16Array::from([hit.node.x, hit.node.y, hit.elevation as u16, site, is_up].as_slice())
     }
 
     pub fn place_flag(&mut self, player: u8, x: u16, y: u16) -> u32 {
@@ -478,6 +478,65 @@ pub fn wasm_build_clean_wld_sample(title: &str, width: u16, height: u16) -> Uint
 
     let bytes = wld.to_wld_bytes();
     Uint8Array::from(bytes.as_slice())
+}
+
+/// Decodes an imported original `TEX*.LBM` IFF terrain atlas into raw 8-bit indexed pixels,
+/// 256x3 RGB palette bytes, and flat `[low, high, rate, flags]` CRNG color-cycling ranges
+/// for GPU xBRZ upscaling & real-time water/lava palette cycling!
+#[wasm_bindgen]
+pub struct DecodedIndexedAtlas {
+    width: u16,
+    height: u16,
+    pixels: Vec<u8>,
+    palette_rgb: Vec<u8>,
+    cycle_ranges: Vec<u16>,
+}
+
+#[wasm_bindgen]
+impl DecodedIndexedAtlas {
+    pub fn width(&self) -> u16 {
+        self.width
+    }
+
+    pub fn height(&self) -> u16 {
+        self.height
+    }
+
+    pub fn pixels(&self) -> Uint8Array {
+        Uint8Array::from(self.pixels.as_slice())
+    }
+
+    pub fn palette_rgb(&self) -> Uint8Array {
+        Uint8Array::from(self.palette_rgb.as_slice())
+    }
+
+    pub fn cycle_ranges(&self) -> Uint16Array {
+        Uint16Array::from(self.cycle_ranges.as_slice())
+    }
+}
+
+#[wasm_bindgen]
+pub fn wasm_decode_iff_indexed_atlas(lbm_bytes: &[u8]) -> Result<DecodedIndexedAtlas, JsValue> {
+    let img = IffImage::parse(lbm_bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    let mut palette_rgb = Vec::with_capacity(768);
+    for c in &img.palette.colors {
+        palette_rgb.push(c.r);
+        palette_rgb.push(c.g);
+        palette_rgb.push(c.b);
+    }
+    let mut cycle_ranges = Vec::new();
+    for cr in &img.palette.cycle_ranges {
+        if cr.is_active() {
+            cycle_ranges.extend_from_slice(&[cr.low as u16, cr.high as u16, cr.rate, cr.flags]);
+        }
+    }
+    Ok(DecodedIndexedAtlas {
+        width: img.width,
+        height: img.height,
+        pixels: img.pixels,
+        palette_rgb,
+        cycle_ranges,
+    })
 }
 
 /// Runs the exact 10,000-tick determinism benchmark inside WebAssembly and returns the 16-char hex hash.

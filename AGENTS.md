@@ -30,12 +30,15 @@ Verbindliches Regelwerk für alle KI-Agenten und Entwickler in diesem Repository
 | `crates/s2-wasm` | Schlanke `wasm-bindgen`-Brücke zwischen Rust-Engine und Browser. |
 | `web/` | WebGL2/WebGPU-Renderer, lokaler IndexedDB-Asset-Store (0 Bytes Upload), räumliche WebAudio-Engine, klassische verschiebbare Siedler-2-Fenster-UI und Playwright-E2E-Suite. |
 
-## 3. GitHub-Issue-Workflow & Definition of Done
+## 3. GitHub-Issue-Workflow, Multi-Contributor-Regel & Definition of Done
 
-1. **Planung & Zuweisung:**
-   - Alle Arbeiten folgen der GitHub-Roadmap (Meilensteine **M1–M7**, Issues **#60–#74**).
-   - Vor Beginn der Arbeit an einem Issue wird es sofort `flathack` zugewiesen:
-     `gh issue edit <NR> --repo flathack/Die-Siedler-2 --add-assignee flathack`
+1. **Strikte Multi-Contributor-Koordination (Zwingend):**
+   - Vor der Auswahl jedes Issues **muss** geprüft werden, ob bereits ein anderer Contributor am Issue oder einem zugehörigen offenen PR arbeitet:
+     `gh issue list --repo flathack/Die-Siedler-2 --state open --json number,title,assignees`
+     `gh pr list --repo flathack/Die-Siedler-2 --state open`
+   - **Niemals** ein Issue bearbeiten oder übernehmen, das bereits einem anderen Contributor (z. B. `Nekura`) zugewiesen ist!
+   - Nur freie Issues (`assignees: []`) auswählen, deren Vorbedingungen erfüllt sind und die keine Dateikonflikte mit parallel von anderen Contributoren bearbeiteten Issues erzeugen.
+   - Nach `--add-assignee flathack` sofort per `gh issue view <NR> --json assignees` gegenprüfen, dass kein paralleler Race-Claim vorliegt; vor jedem Push `git pull --rebase origin main` ausführen.
 2. **Pflicht-Abnahmekriterien vor dem Schließen jedes Issues:**
    ```bash
    ./scripts/hygiene-check.sh --self-test && ./scripts/hygiene-check.sh
