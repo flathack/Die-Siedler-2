@@ -1019,6 +1019,7 @@ function openPostkasten() {
       </div>`
     );
     void hasLupe;
+    drawMagnifierFrame();
     win.body.querySelectorAll<HTMLElement>("[data-testid^='postbox-goto-']").forEach((bt) => {
       bt.addEventListener("click", () => {
         const x = Number(bt.dataset.x);
@@ -1027,6 +1028,7 @@ function openPostkasten() {
         dbg().centerCameraOn(x, y);
         const label = win.body.querySelector(".s2-lupe-panel .s2-hint");
         if (label) label.textContent = `Live-Lupe (${x}, ${y})`;
+        drawMagnifierFrame();
       });
     });
   });
@@ -1035,24 +1037,28 @@ function openPostkasten() {
 
 // Live magnifier: copies a crop of the main WebGL canvas around screen center
 // (camera is centered on the selected postbox location) into the Lupe canvas.
+function drawMagnifierFrame() {
+  const lupe = document.getElementById("lupe-canvas") as HTMLCanvasElement | null;
+  const main = document.getElementById("game-canvas") as HTMLCanvasElement | null;
+  if (lupe && main && magnifierTarget) {
+    const ctx = lupe.getContext("2d");
+    if (ctx && main.width > 0 && main.height > 0) {
+      const sw = Math.min(220, main.width);
+      const sh = Math.min(150, main.height);
+      const sx = Math.floor((main.width - sw) / 2);
+      const sy = Math.floor((main.height - sh) / 2);
+      ctx.clearRect(0, 0, lupe.width, lupe.height);
+      ctx.drawImage(main, sx, sy, sw, sh, 0, 0, lupe.width, lupe.height);
+      ctx.strokeStyle = "#c9b37e";
+      ctx.lineWidth = 2;
+      ctx.strokeRect(1, 1, lupe.width - 2, lupe.height - 2);
+    }
+  }
+}
+
 function startMagnifierLoop() {
   const step = () => {
-    const lupe = document.getElementById("lupe-canvas") as HTMLCanvasElement | null;
-    const main = document.getElementById("game-canvas") as HTMLCanvasElement | null;
-    if (lupe && main && magnifierTarget) {
-      const ctx = lupe.getContext("2d");
-      if (ctx && main.width > 0 && main.height > 0) {
-        const sw = Math.min(220, main.width);
-        const sh = Math.min(150, main.height);
-        const sx = Math.floor((main.width - sw) / 2);
-        const sy = Math.floor((main.height - sh) / 2);
-        ctx.clearRect(0, 0, lupe.width, lupe.height);
-        ctx.drawImage(main, sx, sy, sw, sh, 0, 0, lupe.width, lupe.height);
-        ctx.strokeStyle = "#c9b37e";
-        ctx.lineWidth = 2;
-        ctx.strokeRect(1, 1, lupe.width - 2, lupe.height - 2);
-      }
-    }
+    drawMagnifierFrame();
     requestAnimationFrame(step);
   };
   requestAnimationFrame(step);
