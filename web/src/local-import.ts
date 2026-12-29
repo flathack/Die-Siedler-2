@@ -111,6 +111,7 @@ export function mountLocalImport(root: HTMLElement) {
     }
     if (!files.size) throw new Error("Keine unterstützten Dateien gefunden.");
     await replaceFiles(files);
+    root.dispatchEvent(new Event("stored"));
     return files.size + " Datei(en) lokal gespeichert · " + bytes + " Bytes";
   }
 
@@ -146,6 +147,20 @@ export function mountLocalImport(root: HTMLElement) {
   };
   clear.onclick = () => run(async () => {
     await replaceFiles(new Map());
+    root.dispatchEvent(new Event("stored"));
     return "Lokale Dateien gelöscht.";
   });
+}
+
+export async function listLocalFiles(): Promise<string[]> {
+  const db = await openDatabase();
+  try {
+    return await new Promise<string[]>((ok, fail) => {
+      const request = db.transaction(store).objectStore(store).getAllKeys();
+      request.onsuccess = () => ok(request.result.map(String));
+      request.onerror = () => fail(request.error);
+    });
+  } finally {
+    db.close();
+  }
 }

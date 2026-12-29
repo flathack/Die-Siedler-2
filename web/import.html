@@ -5,6 +5,7 @@
 <title>Lokaler Dateiimport</title>
 <style>
   body { font: 1rem/1.6 system-ui; margin: 8vh auto; max-width: 40rem; padding: 1rem; color: #23392d }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere } canvas, select { max-width: 100% }
   main { border: 2px dashed #648672; border-radius: 1rem; padding: 2rem; background: #f5faf6 }
   button, input, output { margin-block: .6rem; font: inherit; max-width: 100% }
   output { display: block; font-weight: bold }
@@ -16,9 +17,12 @@
   <label>Ordner auswählen <input type="file" webkitdirectory multiple></label>
   <output aria-live="polite"></output>
   <button data-clear>Lokale Dateien löschen</button>
+  <section hidden><h2>Lokale Vorschau</h2><select aria-label="Datei"></select><pre></pre><canvas hidden></canvas></section>
 </main>
 <script type="module">
   import { mountLocalImport } from "./src/local-import.ts";
+  import { mountPreview } from "./src/preview.ts";
+  await mountPreview(document.querySelector("section"));
   mountLocalImport(document.querySelector("main"));
 </script>
 </html>

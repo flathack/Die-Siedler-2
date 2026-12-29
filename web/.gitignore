@@ -1,0 +1,4 @@
+/public/inspector.wasm
+/.vite/
+/node_modules/
+/test-results/
