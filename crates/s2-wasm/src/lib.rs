@@ -3,11 +3,16 @@
 use js_sys::{Float32Array, Uint8Array, Uint16Array, Uint32Array};
 use s2_ai::AiController;
 use s2_formats::{
-    BobFile, DetectedFormat, GerFile, GouraudTable, IffImage, LstArchive, RtxMission, WldMap,
-    XmidiSong,
+    ArchiveItem, BobFile, DetectedFormat, GerFile, GouraudTable, IffImage, LstArchive, Palette256,
+    RtxMission, SoundEntry, WldMap, XmidiSong,
+};
+use s2_render::atlas::{
+    RenderBuildingKind, RenderConstructionStage, RenderCropStage, RenderProfession, RenderSignKind,
+    RenderSoldierRank,
 };
 use s2_render::{
-    Camera2D, build_entity_instances, build_road_mesh, build_terrain_mesh, node_world_pos,
+    Camera2D, ShowcaseProp, ShowcasePropKind, build_entity_instances_with_props,
+    build_particle_emitters, build_road_mesh, build_terrain_mesh, node_world_pos,
     pick_terrain_exact,
 };
 use s2_sim::{
@@ -276,6 +281,7 @@ pub struct WasmGameEngine {
     cached_terrain: Vec<f32>,
     map_title: String,
     show_sites: bool,
+    showcase_props: Vec<ShowcaseProp>,
 }
 
 #[wasm_bindgen]
@@ -300,6 +306,7 @@ impl WasmGameEngine {
             cached_terrain,
             map_title: "Standalone HD Insel".to_string(),
             show_sites: false,
+            showcase_props: Vec::new(),
         }
     }
 
@@ -326,6 +333,7 @@ impl WasmGameEngine {
         }
         self.cached_terrain = build_terrain_mesh(&self.world);
         self.terrain_dirty = false;
+        self.showcase_props.clear();
         self.map_title = title.clone();
         Ok(title)
     }
@@ -395,6 +403,16 @@ impl WasmGameEngine {
         )
     }
 
+    /// Compute `[pan, gain]` for a positional sound emitted at hex vertex `(x, y)`.
+    pub fn spatial_audio_at_node(&self, x: u16, y: u16) -> Float32Array {
+        let cx = x.min(self.world.width.saturating_sub(1));
+        let cy = y.min(self.world.height.saturating_sub(1));
+        let elev = self.world.heights[HexNode::new(cx, cy).index(self.world.width)];
+        let (wx, wy) = node_world_pos(cx, cy, elev);
+        let sp = self.camera.spatial_audio_for_world_pos(wx, wy);
+        Float32Array::from([sp.pan, sp.gain].as_slice())
+    }
+
     pub fn terrain_vertices(&mut self) -> Float32Array {
         if self.terrain_dirty {
             self.cached_terrain = build_terrain_mesh(&self.world);
@@ -409,8 +427,108 @@ impl WasmGameEngine {
     }
 
     pub fn entity_instances(&self, alpha: f32) -> Float32Array {
-        let instances = build_entity_instances(&self.world, alpha, self.show_sites);
+        let instances = build_entity_instances_with_props(
+            &self.world,
+            alpha,
+            self.show_sites,
+            &self.showcase_props,
+        );
         Float32Array::from(instances.as_slice())
+    }
+
+    pub fn particle_emitters(&self) -> Float32Array {
+        let emitters = build_particle_emitters(&self.world, &self.showcase_props);
+        Float32Array::from(emitters.as_slice())
+    }
+
+    pub fn clear_showcase_props(&mut self) {
+        self.showcase_props.clear();
+    }
+
+    pub fn spawn_showcase_building(
+        &mut self,
+        x: u16,
+        y: u16,
+        nation_id: u8,
+        building_id: u8,
+        stage_id: u8,
+        owner: u8,
+    ) {
+        let nation = match nation_id % 4 {
+            0 => Nation::Romans,
+            1 => Nation::Vikings,
+            2 => Nation::Nubians,
+            _ => Nation::Asians,
+        };
+        let kind = RenderBuildingKind::from_u8(building_id).unwrap_or(RenderBuildingKind::Mill);
+        let stage = RenderConstructionStage::from_u8(stage_id);
+        self.showcase_props.push(ShowcaseProp {
+            node: HexNode::new(x, y),
+            kind: ShowcasePropKind::Building {
+                nation,
+                kind,
+                stage,
+                owner,
+            },
+        });
+    }
+
+    pub fn spawn_showcase_soldier(&mut self, x: u16, y: u16, rank_id: u8, dir_id: u8, owner: u8) {
+        self.showcase_props.push(ShowcaseProp {
+            node: HexNode::new(x, y),
+            kind: ShowcasePropKind::Soldier {
+                rank: RenderSoldierRank::from_u8(rank_id),
+                dir: HexDir::ALL[(dir_id as usize) % 6],
+                owner,
+            },
+        });
+    }
+
+    pub fn spawn_showcase_profession(
+        &mut self,
+        x: u16,
+        y: u16,
+        prof_id: u8,
+        dir_id: u8,
+        owner: u8,
+    ) {
+        let prof = RenderProfession::from_u8(prof_id).unwrap_or(RenderProfession::Lumberjack);
+        self.showcase_props.push(ShowcaseProp {
+            node: HexNode::new(x, y),
+            kind: ShowcasePropKind::Profession {
+                prof,
+                dir: HexDir::ALL[(dir_id as usize) % 6],
+                owner,
+            },
+        });
+    }
+
+    pub fn spawn_showcase_ship(&mut self, x: u16, y: u16, dir_id: u8, owner: u8) {
+        self.showcase_props.push(ShowcaseProp {
+            node: HexNode::new(x, y),
+            kind: ShowcasePropKind::TransportShip {
+                dir: HexDir::ALL[(dir_id as usize) % 6],
+                owner,
+            },
+        });
+    }
+
+    pub fn spawn_showcase_sign(&mut self, x: u16, y: u16, sign_id: u8) {
+        self.showcase_props.push(ShowcaseProp {
+            node: HexNode::new(x, y),
+            kind: ShowcasePropKind::GeologistSign {
+                sign: RenderSignKind::from_u8(sign_id),
+            },
+        });
+    }
+
+    pub fn spawn_showcase_crop(&mut self, x: u16, y: u16, stage_id: u8) {
+        self.showcase_props.push(ShowcaseProp {
+            node: HexNode::new(x, y),
+            kind: ShowcasePropKind::CropField {
+                stage: RenderCropStage::from_u8(stage_id),
+            },
+        });
     }
 
     pub fn set_show_building_sites(&mut self, show: bool) {
@@ -1608,6 +1726,31 @@ pub fn wasm_decode_iff_indexed_atlas(lbm_bytes: &[u8]) -> Result<DecodedIndexedA
     })
 }
 
+/// Decode an IFF `XMID` (`SNG_*.DAT` or `SOUND.LST` track 0) into JSON note events for WebAudio playback.
+#[wasm_bindgen]
+pub fn wasm_decode_xmidi_json(xmidi_bytes: &[u8]) -> Result<String, JsValue> {
+    let song = XmidiSong::parse(xmidi_bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    serde_json::to_string(&song).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Extract a specific `SOUND.LST` PCM effect slot (`slot_index`) as normalized `Float32Array` (`11025 Hz`).
+#[wasm_bindgen]
+pub fn wasm_extract_sound_lst_pcm(
+    sound_lst_bytes: &[u8],
+    slot_index: usize,
+) -> Result<Float32Array, JsValue> {
+    let lst = LstArchive::parse(sound_lst_bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    match lst.items.get(slot_index) {
+        Some(ArchiveItem::Sound(SoundEntry::Pcm(pcm))) => {
+            let f32s = pcm.to_f32_samples();
+            Ok(Float32Array::from(f32s.as_slice()))
+        }
+        _ => Err(JsValue::from_str(
+            "requested SOUND.LST slot does not contain PCM audio",
+        )),
+    }
+}
+
 /// Runs the exact 10,000-tick determinism benchmark inside WebAssembly and returns the 16-char hex hash.
 #[wasm_bindgen]
 pub fn wasm_run_10k_determinism_benchmark_hex() -> String {
@@ -1618,4 +1761,242 @@ pub fn wasm_run_10k_determinism_benchmark_hex() -> String {
 #[wasm_bindgen]
 pub fn wasm_golden_10k_hash_hex() -> String {
     format!("{:016X}", GOLDEN_10K_STATE_HASH)
+}
+
+/// Decoded RGBA8 sprite extracted in-memory from a local `.LST` or `.BOB` archive.
+#[wasm_bindgen]
+pub struct DecodedRgbaSprite {
+    width: u16,
+    height: u16,
+    nx: i16,
+    ny: i16,
+    rgba: Vec<u8>,
+}
+
+#[wasm_bindgen]
+impl DecodedRgbaSprite {
+    pub fn width(&self) -> u16 {
+        self.width
+    }
+
+    pub fn height(&self) -> u16 {
+        self.height
+    }
+
+    pub fn nx(&self) -> i16 {
+        self.nx
+    }
+
+    pub fn ny(&self) -> i16 {
+        self.ny
+    }
+
+    pub fn rgba(&self) -> Uint8Array {
+        Uint8Array::from(self.rgba.as_slice())
+    }
+}
+
+fn resolve_palette(palette_rgb: &[u8], embedded: Option<&Palette256>) -> Palette256 {
+    if palette_rgb.len() >= 768
+        && let Ok(p) = Palette256::from_rgb_bytes(palette_rgb, Some(254))
+    {
+        return p;
+    }
+    if let Some(emb) = embedded {
+        return emb.clone();
+    }
+    Palette256::default()
+}
+
+/// Decode an original `.LST` sprite (`BitmapRle`, `BitmapPlayer`, `BitmapShadow`, or `BitmapRaw`)
+/// to RGBA8. Pass `player_id = 0..6` for baked player color, or `player_id = 255` (`0xFF`) for
+/// dynamic GPU team-color remapping!
+#[wasm_bindgen]
+pub fn wasm_decode_lst_sprite_rgba(
+    lst_bytes: &[u8],
+    item_index: usize,
+    palette_rgb: &[u8],
+    player_id: u8,
+) -> Result<DecodedRgbaSprite, JsValue> {
+    let lst = LstArchive::parse(lst_bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    let spr = lst
+        .sprite_at(item_index)
+        .ok_or_else(|| JsValue::from_str("LST slot does not contain a bitmap sprite"))?;
+    let pal = resolve_palette(palette_rgb, lst.first_palette());
+    let rgba = spr.render_rgba(&pal, player_id);
+    Ok(DecodedRgbaSprite {
+        width: spr.width,
+        height: spr.height,
+        nx: spr.nx,
+        ny: spr.ny,
+        rgba,
+    })
+}
+
+/// Decode & compose a 6-direction `.BOB` settler body + tool/ware overlay frame to RGBA8
+/// with player-color remapping (`player_id = 0..6`, or `255` for GPU dynamic team-key remapping).
+#[wasm_bindgen]
+pub fn wasm_decode_bob_frame_rgba(
+    bob_bytes: &[u8],
+    group_id: usize,
+    fat: bool,
+    direction: u8,
+    anim_step: u8,
+    palette_rgb: &[u8],
+    player_id: u8,
+) -> Result<DecodedRgbaSprite, JsValue> {
+    let bob = BobFile::parse(bob_bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    let pal = resolve_palette(palette_rgb, None);
+    let composed = bob.compose_sprite(group_id, fat, direction, anim_step);
+    let rgba = composed.render_rgba(&pal, player_id);
+    Ok(DecodedRgbaSprite {
+        width: composed.width,
+        height: composed.height,
+        nx: composed.nx,
+        ny: composed.ny,
+        rgba,
+    })
+}
+
+/// Build a valid clean-room `.LST` binary archive (0 proprietary bytes!) containing an embedded
+/// `BobType = 5` palette + a `BobType = 4` player-colored RLE sprite for E2E pipeline tests.
+#[wasm_bindgen]
+pub fn wasm_build_clean_lst_sample() -> Uint8Array {
+    let pal = Palette256::default();
+    let mut out = Vec::with_capacity(2048);
+    out.extend_from_slice(&0x4E20u16.to_le_bytes());
+    out.extend_from_slice(&2u32.to_le_bytes());
+
+    // Item 0: used = 1, BobType 5 palette (256 colors)
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&5u16.to_le_bytes());
+    out.extend_from_slice(&256u16.to_le_bytes());
+    for c in &pal.colors {
+        out.extend_from_slice(&[c.r, c.g, c.b]);
+    }
+
+    // Item 1: used = 1, BobType 4 player-colored 32x32 RLE banner/keep sprite
+    let w = 32u16;
+    let h = 32u16;
+    let mut lines: Vec<Vec<u8>> = Vec::with_capacity(h as usize);
+    for y in 0..32u8 {
+        let mut row = Vec::new();
+        if (4..28).contains(&y) {
+            row.push(6);
+            if y < 14 {
+                row.push(0x80 + 20);
+                row.push((y - 4) & 7);
+            } else {
+                row.push(0xC0 + 6);
+                row.push(190);
+                row.push(0x80 + 8);
+                row.push(5);
+                row.push(0xC0 + 6);
+                row.push(165);
+            }
+        } else {
+            row.push(32);
+        }
+        lines.push(row);
+    }
+
+    let table_bytes = (h as usize) * 2;
+    let mut block = Vec::new();
+    let mut cur_off = table_bytes as u16;
+    for line in &lines {
+        block.extend_from_slice(&cur_off.to_le_bytes());
+        cur_off += line.len() as u16;
+    }
+    for line in &lines {
+        block.extend_from_slice(line);
+    }
+
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&4u16.to_le_bytes());
+    out.extend_from_slice(&16i16.to_le_bytes());
+    out.extend_from_slice(&28i16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&w.to_le_bytes());
+    out.extend_from_slice(&h.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(block.len() as u32).to_le_bytes());
+    out.extend_from_slice(&block);
+
+    Uint8Array::from(out.as_slice())
+}
+
+/// Build a valid clean-room `.BOB` (`0x01F6`) binary sprite archive (0 proprietary bytes!)
+/// with 96 body frames, 6 directional tool/ware overlays, and player-colored tunics.
+#[wasm_bindgen]
+pub fn wasm_build_clean_bob_sample() -> Uint8Array {
+    let mut out = Vec::with_capacity(4096);
+    out.extend_from_slice(&0x01F6u16.to_le_bytes());
+
+    let mut body_pool = Vec::new();
+    let mut body_offsets = Vec::with_capacity(16);
+    for y in 0..16u8 {
+        body_offsets.push(body_pool.len() as u16);
+        if (2..6).contains(&y) {
+            body_pool.extend_from_slice(&[13, 0xC0 + 6, 210, 13]);
+        } else if (6..12).contains(&y) {
+            body_pool.extend_from_slice(&[12, 0x80 + 8, 2 + (y & 3), 12]);
+        } else if (12..15).contains(&y) {
+            body_pool.extend_from_slice(&[13, 0xC0 + 2, 95, 2, 0xC0 + 2, 95, 13]);
+        } else {
+            body_pool.push(32);
+        }
+    }
+    out.extend_from_slice(&0x01F5u16.to_le_bytes());
+    out.extend_from_slice(&(body_pool.len() as u16).to_le_bytes());
+    out.extend_from_slice(&body_pool);
+
+    for _ in 0..96 {
+        out.extend_from_slice(&0x01F4u16.to_le_bytes());
+        out.push(16);
+        for &off in &body_offsets {
+            out.extend_from_slice(&off.to_le_bytes());
+        }
+        out.push(14);
+    }
+
+    let mut ov_line_offsets_per_dir = Vec::with_capacity(6);
+    for dir in 0..6u8 {
+        let mut pool = Vec::new();
+        let mut offs = Vec::with_capacity(12);
+        let x_pad = 8 + dir * 2;
+        for y in 0..12u8 {
+            offs.push(pool.len() as u16);
+            if (3..8).contains(&y) {
+                pool.extend_from_slice(&[x_pad, 0xC0 + 5, 230, 32 - x_pad - 5]);
+            } else {
+                pool.push(32);
+            }
+        }
+        out.extend_from_slice(&0x01F5u16.to_le_bytes());
+        out.extend_from_slice(&(pool.len() as u16).to_le_bytes());
+        out.extend_from_slice(&pool);
+        ov_line_offsets_per_dir.push(offs);
+    }
+
+    out.extend_from_slice(&6u16.to_le_bytes());
+    for offs in &ov_line_offsets_per_dir {
+        out.extend_from_slice(&0x01F4u16.to_le_bytes());
+        out.push(12);
+        for &off in offs {
+            out.extend_from_slice(&off.to_le_bytes());
+        }
+        out.push(12);
+    }
+
+    out.extend_from_slice(&96u16.to_le_bytes());
+    for _step in 0..8u16 {
+        for _fat in 0..2u16 {
+            for dir in 0..6u16 {
+                out.extend_from_slice(&dir.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+            }
+        }
+    }
+
+    Uint8Array::from(out.as_slice())
 }

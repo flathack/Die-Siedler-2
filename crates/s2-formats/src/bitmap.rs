@@ -30,6 +30,9 @@ impl IndexedSprite {
     }
 
     pub fn render_rgba(&self, palette: &Palette256, player_id: u8) -> Vec<u8> {
+        if player_id == 0xFF {
+            return self.render_rgba_team_keyed(palette);
+        }
         let player_base = PLAYER_PALETTE_BASES[(player_id as usize) % PLAYER_PALETTE_BASES.len()];
         let mut out = Vec::with_capacity(self.pixels.len() * 4);
         for &px in &self.pixels {
@@ -42,6 +45,27 @@ impl IndexedSprite {
                 let idx = player_base.saturating_add(shade.min(7)) as usize;
                 let c = palette.colors[idx];
                 out.extend_from_slice(&[c.r, c.g, c.b, 255]);
+            } else {
+                let c = palette.colors[(px & 0xFF) as usize];
+                out.extend_from_slice(&[c.r, c.g, c.b, 255]);
+            }
+        }
+        out
+    }
+
+    /// Render to RGBA8 while encoding `PIXEL_PLAYER_FLAG` pixels in shaded magenta key `(L, L/25, L, 255)`
+    /// so the GPU instanced sprite shader can dynamically tint team colors per `owner_player` (`0..7`).
+    pub fn render_rgba_team_keyed(&self, palette: &Palette256) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.pixels.len() * 4);
+        for &px in &self.pixels {
+            if px == PIXEL_TRANSPARENT {
+                out.extend_from_slice(&[0, 0, 0, 0]);
+            } else if px == PIXEL_SHADOW {
+                out.extend_from_slice(&[0, 0, 0, 112]);
+            } else if (px & PIXEL_PLAYER_FLAG) != 0 {
+                let shade = ((px & 0x7FFF) as u8).min(7);
+                let lum = 74u8.saturating_add(shade.saturating_mul(25));
+                out.extend_from_slice(&[lum, lum / 25, lum, 255]);
             } else {
                 let c = palette.colors[(px & 0xFF) as usize];
                 out.extend_from_slice(&[c.r, c.g, c.b, 255]);
