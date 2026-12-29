@@ -146,12 +146,37 @@ test.describe("Issue #73: Campaigns, Free Play (7 Parties), Split Screen & In-Ga
         )
     );
     await page.evaluate(() => window.__S2_DEBUG__!.renderAtTime(0));
-    const before = await page.evaluate(() => window.__S2_DEBUG__!.splitSummary());
+    const before = await page.evaluate(() => {
+      const api = window.__S2_DEBUG__!;
+      const summary = api.splitSummary();
+      const fullCanvasColors = (id: string) => {
+        const c = document.getElementById(id) as HTMLCanvasElement;
+        const tmp = document.createElement("canvas");
+        tmp.width = 128;
+        tmp.height = 144;
+        const ctx = tmp.getContext("2d")!;
+        ctx.drawImage(c, 0, 0, tmp.width, tmp.height);
+        const d = ctx.getImageData(0, 0, tmp.width, tmp.height).data;
+        const colors = new Set<number>();
+        let nonBlack = 0;
+        for (let i = 0; i < d.length; i += 4) {
+          if (d[i] + d[i + 1] + d[i + 2] > 15) nonBlack++;
+          colors.add((d[i] >> 3 << 10) | (d[i + 1] >> 3 << 5) | (d[i + 2] >> 3));
+        }
+        return { colors: colors.size, nonBlackRatio: nonBlack / (tmp.width * tmp.height) };
+      };
+      return {
+        ...summary,
+        fullCanvas1: fullCanvasColors("game-canvas"),
+        fullCanvas2: fullCanvasColors("game-canvas-p2"),
+      };
+    });
     expect(before.active).toBe(true);
     expect(before.canvas1.nonBlackRatio).toBeGreaterThan(0.85);
     expect(before.canvas2.nonBlackRatio).toBeGreaterThan(0.85);
-    expect(before.canvas1.distinctBuckets).toBeGreaterThan(8);
-    expect(before.canvas2.distinctBuckets).toBeGreaterThanOrEqual(5);
+    expect(before.fullCanvas1.colors).toBeGreaterThan(20);
+    expect(before.fullCanvas2.colors).toBeGreaterThan(20);
+    expect(before.fullCanvas2.nonBlackRatio).toBeGreaterThan(0.85);
     expect(before.camera1.centerX).not.toBe(before.camera2.centerX);
 
     // Right-drag on the second viewport pans ONLY camera 2.
