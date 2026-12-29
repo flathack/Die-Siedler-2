@@ -16,11 +16,12 @@ use s2_render::{
     pick_terrain_exact,
 };
 use s2_sim::{
-    BuildingKind, BuildingSite, Economy, GOLDEN_10K_STATE_HASH, HexDir, HexNode, MilitaryState,
-    Nation, OutdoorRole, OutdoorState, RoadKind, SIM_TICK_MS, SimCommand, SimWorld, StorageItem,
-    Tool, Ware, WareDestination, WareType, build_road_auto, build_road_steps, demolish_road,
-    fire_catapult, launch_attack, place_flag_entity, populate_outdoor_demo,
-    run_10k_determinism_benchmark, step_military_tick, step_toroidal,
+    BuildingKind, BuildingSite, Economy, ExpeditionCommand, GOLDEN_10K_STATE_HASH, HexDir, HexNode,
+    MaritimeState, MilitaryState, Nation, OutdoorRole, OutdoorState, RoadKind, SIM_TICK_MS,
+    ShipKind, ShipPurpose, SimCommand, SimWorld, StorageItem, Tool, Ware, WareDestination,
+    WareType, build_road_auto, build_road_steps, command_expedition, demolish_road, find_sea_route,
+    fire_catapult, harbor_sea_node, launch_attack, place_flag_entity, populate_outdoor_demo,
+    run_10k_determinism_benchmark, start_expedition, step_military_tick, step_toroidal,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -206,6 +207,69 @@ struct MilitarySummary {
     catapult_hits: u32,
     catapult_misses: u32,
     tick: u64,
+}
+
+#[derive(Serialize)]
+struct MaritimeHarborSummary {
+    building_id: u32,
+    player: u8,
+    x: u16,
+    y: u16,
+    sea_x: Option<u16>,
+    sea_y: Option<u16>,
+    boards: u16,
+    granite: u16,
+    builders: u16,
+}
+
+#[derive(Serialize)]
+struct ShipSummary {
+    id: u32,
+    owner: u8,
+    kind: u8,
+    kind_name: String,
+    x: u16,
+    y: u16,
+    next_x: u16,
+    next_y: u16,
+    heading: u8,
+    progress_permille: u16,
+    docked_harbor: Option<u32>,
+    purpose: String,
+    cargo_len: usize,
+    returning: bool,
+}
+
+#[derive(Serialize)]
+struct ExpeditionSummary {
+    id: u32,
+    player: u8,
+    harbor_id: u32,
+    state: String,
+    boards: u8,
+    granite: u8,
+    builder: bool,
+    ship_id: Option<u32>,
+    colony_harbor_id: Option<u32>,
+    heading: Option<u8>,
+    origin_sea_x: u16,
+    origin_sea_y: u16,
+}
+
+#[derive(Serialize)]
+struct MaritimeSummary {
+    active: bool,
+    ships: Vec<ShipSummary>,
+    expeditions: Vec<ExpeditionSummary>,
+    harbors: Vec<MaritimeHarborSummary>,
+    ships_built: u32,
+    rowboats_built: u32,
+    trade_voyages: u32,
+    wares_delivered: u32,
+    professions_delivered: u32,
+    expeditions_started: u32,
+    colonies_founded: u32,
+    expeditions_returned: u32,
 }
 
 #[wasm_bindgen]
@@ -1120,6 +1184,205 @@ impl WasmGameEngine {
             catapult_hits: m.stats.catapult_hits,
             catapult_misses: m.stats.catapult_misses,
             tick: self.world.tick,
+        };
+        serde_json::to_string(&summary).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Starts the maritime demo (#67) with two coastal harbors, a shipyard-built
+    /// fleet, overseas trade supplies and an unclaimed colony spot.
+    pub fn start_maritime_demo(&mut self) -> u32 {
+        let w = self.world.width;
+        let h = self.world.height;
+        let mut eco = Economy::new();
+        let p = eco.add_player(Nation::Romans);
+        self.world.economy = eco;
+        self.world.outdoor = OutdoorState::default();
+        self.world.military = MilitaryState::default();
+
+        let mut candidates: Vec<(HexNode, HexNode)> = Vec::new();
+        for y in 1..h - 1 {
+            for x in 1..w - 1 {
+                let node = HexNode::new(x, y);
+                if self.world.harbor_spots[node.index(w)]
+                    && let Some(sea) = harbor_sea_node(&self.world, node)
+                {
+                    candidates.push((node, sea));
+                }
+            }
+        }
+        let mut chosen: Option<(usize, usize)> = None;
+        'pair: for i in 0..candidates.len() {
+            for j in 0..candidates.len() {
+                if i == j {
+                    continue;
+                }
+                if find_sea_route(&self.world, candidates[i].1, candidates[j].1).is_some() {
+                    chosen = Some((i, j));
+                    break 'pair;
+                }
+            }
+        }
+        let (node_a, sea_a, node_b) = if let Some((i, j)) = chosen {
+            (candidates[i].0, candidates[i].1, candidates[j].0)
+        } else {
+            let a = HexNode::new(w / 4, h / 2);
+            let b = HexNode::new((w * 3) / 4, h / 2);
+            let sea = harbor_sea_node(&self.world, a).unwrap_or(HexNode::new(w / 2, h / 2));
+            (a, sea, b)
+        };
+        let harbor_a =
+            self.world
+                .economy
+                .spawn_building(p, BuildingKind::Harbor, node_a, true, None);
+        let _harbor_b =
+            self.world
+                .economy
+                .spawn_building(p, BuildingKind::Harbor, node_b, true, None);
+        self.world.economy.grant_ware(harbor_a, Ware::Boards, 80);
+        self.world.economy.grant_ware(harbor_a, Ware::Granite, 50);
+        self.world
+            .economy
+            .grant_profession(harbor_a, s2_sim::Profession::Builder, 6);
+        // Ensure an unclaimed colony harbor spot exists adjacent to harbor A's dock.
+        for ring in 1..=2 {
+            let mut found = None;
+            for dir in HexDir::ALL {
+                let mut n = sea_a;
+                for _ in 0..ring {
+                    n = step_toroidal(n, dir, w, h);
+                }
+                if n != node_a
+                    && n != node_b
+                    && self.world.heights[n.index(w)] >= 2
+                    && !self.world.economy.has_building_at(n)
+                {
+                    found = Some(n);
+                    break;
+                }
+            }
+            if let Some(spot) = found {
+                self.world.harbor_spots[spot.index(w)] = true;
+                break;
+            }
+        }
+        self.world.maritime = MaritimeState::new_for_world(w, h);
+        self.world
+            .maritime
+            .add_ship(p, ShipKind::TransportShip, sea_a, Some(harbor_a));
+        self.world
+            .maritime
+            .add_ship(p, ShipKind::TransportShip, sea_a, Some(harbor_a));
+        self.terrain_dirty = true;
+        self.world.maritime.ships.len() as u32
+    }
+
+    pub fn maritime_active(&self) -> bool {
+        !self.world.maritime.is_empty()
+    }
+
+    pub fn maritime_ship_count(&self) -> u32 {
+        self.world.maritime.ships.len() as u32
+    }
+
+    pub fn start_expedition_cmd(&mut self, harbor_id: u32) -> i32 {
+        match start_expedition(&mut self.world, harbor_id) {
+            Ok(id) => id as i32,
+            Err(_) => -1,
+        }
+    }
+
+    pub fn command_expedition_cmd(&mut self, expedition_id: u32, cmd: u8, dir: u8) -> bool {
+        let command = match cmd {
+            0 => ExpeditionCommand::Sail(HexDir::ALL[(dir as usize) % 6]),
+            1 => ExpeditionCommand::Return,
+            2 => ExpeditionCommand::FoundColony,
+            _ => ExpeditionCommand::Abort,
+        };
+        command_expedition(&mut self.world, expedition_id, command).is_ok()
+    }
+
+    pub fn maritime_summary_json(&self) -> String {
+        let m = &self.world.maritime;
+        let ships = m
+            .ships
+            .iter()
+            .map(|s| ShipSummary {
+                id: s.id,
+                owner: s.owner,
+                kind: s.kind as u8,
+                kind_name: s.kind.name_de().to_string(),
+                x: s.at.x,
+                y: s.at.y,
+                next_x: s.next.x,
+                next_y: s.next.y,
+                heading: s.heading as u8,
+                progress_permille: s.progress_permille,
+                docked_harbor: s.docked_harbor,
+                purpose: match s.purpose {
+                    ShipPurpose::Idle => "Idle",
+                    ShipPurpose::Trade { .. } => "Trade",
+                    ShipPurpose::Expedition { .. } => "Expedition",
+                }
+                .to_string(),
+                cargo_len: s.cargo.len(),
+                returning: s.returning,
+            })
+            .collect();
+        let expeditions = m
+            .expeditions
+            .iter()
+            .map(|e| ExpeditionSummary {
+                id: e.id,
+                player: e.player,
+                harbor_id: e.harbor_id,
+                state: format!("{:?}", e.state),
+                boards: e.boards,
+                granite: e.granite,
+                builder: e.builder,
+                ship_id: e.ship_id,
+                colony_harbor_id: e.colony_harbor_id,
+                heading: e.heading.map(|d| d as u8),
+                origin_sea_x: e.origin_sea.x,
+                origin_sea_y: e.origin_sea.y,
+            })
+            .collect();
+        let harbors = self
+            .world
+            .economy
+            .buildings
+            .iter()
+            .filter(|b| b.kind == BuildingKind::Harbor)
+            .map(|b| {
+                let sea = harbor_sea_node(&self.world, b.node);
+                let st = b.storage.as_ref();
+                MaritimeHarborSummary {
+                    building_id: b.id,
+                    player: b.player,
+                    x: b.node.x,
+                    y: b.node.y,
+                    sea_x: sea.map(|n| n.x),
+                    sea_y: sea.map(|n| n.y),
+                    boards: st.map(|s| s.wares[Ware::Boards.index()]).unwrap_or(0),
+                    granite: st.map(|s| s.wares[Ware::Granite.index()]).unwrap_or(0),
+                    builders: st
+                        .map(|s| s.professions[s2_sim::Profession::Builder.index()])
+                        .unwrap_or(0),
+                }
+            })
+            .collect();
+        let summary = MaritimeSummary {
+            active: !m.is_empty(),
+            ships,
+            expeditions,
+            harbors,
+            ships_built: m.stats.ships_built,
+            rowboats_built: m.stats.rowboats_built,
+            trade_voyages: m.stats.trade_voyages,
+            wares_delivered: m.stats.wares_delivered,
+            professions_delivered: m.stats.professions_delivered,
+            expeditions_started: m.stats.expeditions_started,
+            colonies_founded: m.stats.colonies_founded,
+            expeditions_returned: m.stats.expeditions_returned,
         };
         serde_json::to_string(&summary).unwrap_or_else(|_| "{}".to_string())
     }

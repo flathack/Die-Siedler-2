@@ -1246,6 +1246,32 @@ pub fn build_entity_instances_with_props(
         push_sorted(&mut sprites, ix, iy, 30, boulder_spec, -1.0);
     }
 
+    // Maritime ships (Transport Ships & Rowboats) with sub-tick sea-node interpolation
+    for ship in &world.maritime.ships {
+        if ship.at.x >= w || ship.at.y >= h || ship.next.x >= w || ship.next.y >= h {
+            continue;
+        }
+        let p0 = node_world_pos(ship.at.x, ship.at.y, world.heights[ship.at.index(w)]);
+        let p1 = node_world_pos(ship.next.x, ship.next.y, world.heights[ship.next.index(w)]);
+        if (p1.0 - p0.0).abs() > TILE_WIDTH * 3.0 || (p1.1 - p0.1).abs() > TILE_HEIGHT * 3.0 {
+            continue;
+        }
+        let t = if ship.at == ship.next {
+            0.0
+        } else {
+            ((ship.progress_permille as f32) + a * s2_sim::maritime::SHIP_SPEED_PERMILLE as f32)
+                .clamp(0.0, 1000.0)
+                / 1000.0
+        };
+        let ix = p0.0 + (p1.0 - p0.0) * t;
+        let iy = p0.1 + (p1.1 - p0.1) * t;
+        let spec = match ship.kind {
+            s2_sim::ShipKind::Rowboat => rowboat_sprite(ship.heading, global_frame4),
+            s2_sim::ShipKind::TransportShip => transport_ship_sprite(ship.heading, global_frame4),
+        };
+        push_sorted(&mut sprites, ix, iy, 12, spec, ship.owner as f32);
+    }
+
     sprites.sort_by(|lhs, rhs| {
         lhs.sort_y
             .total_cmp(&rhs.sort_y)

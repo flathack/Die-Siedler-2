@@ -443,7 +443,7 @@ pub fn recompute_territory(world: &mut SimWorld) {
     for b in &world.economy.buildings {
         if b.kind == BuildingKind::Headquarters {
             centers.push((b.player, b.node, TERRITORY_RADIUS_HQ));
-        } else if is_occupied_military(b) {
+        } else if b.kind == BuildingKind::Harbor || is_occupied_military(b) {
             centers.push((b.player, b.node, TERRITORY_RADIUS_MILITARY));
         }
     }
