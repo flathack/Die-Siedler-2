@@ -100,6 +100,10 @@ pub struct Building {
     pub deposit: u16,
     pub storage: Option<Storage>,
     pub soldiers: u8,
+    #[serde(default)]
+    pub garrison: Vec<u8>,
+    #[serde(default = "default_true")]
+    pub gold_supply: bool,
     pub ammo: u8,
     pub shipyard_mode: ShipyardMode,
     pub smith_next_shield: bool,
@@ -107,7 +111,35 @@ pub struct Building {
     pub production_count: u32,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 impl Building {
+    pub fn set_garrison(&mut self, ranks: Vec<u8>) {
+        self.soldiers = ranks.len().min(u8::MAX as usize) as u8;
+        self.garrison = ranks;
+    }
+
+    pub fn add_soldier(&mut self, rank: u8) {
+        let cap = if self.kind.is_military() {
+            self.kind.military_capacity() as usize
+        } else {
+            usize::MAX
+        };
+        if self.garrison.len() < cap {
+            self.garrison.push(rank);
+            self.soldiers = self.garrison.len().min(u8::MAX as usize) as u8;
+        }
+    }
+
+    pub fn take_garrison_up_to(&mut self, max: usize) -> Vec<u8> {
+        let take = max.min(self.garrison.len());
+        let out = self.garrison.split_off(self.garrison.len() - take);
+        self.soldiers = self.garrison.len() as u8;
+        out
+    }
+
     fn new(id: u32, player: u8, kind: BuildingKind, node: HexNode, built: bool) -> Self {
         Self {
             id,
@@ -129,6 +161,8 @@ impl Building {
                 None
             },
             soldiers: 0,
+            garrison: Vec::new(),
+            gold_supply: true,
             ammo: 0,
             shipyard_mode: ShipyardMode::Rowboats,
             smith_next_shield: false,
@@ -799,7 +833,7 @@ impl Economy {
             Cargo::Soldier => {
                 let b = &mut self.buildings[dest_idx];
                 if b.kind.is_military() && b.soldiers < b.kind.military_capacity() {
-                    b.soldiers += 1;
+                    b.add_soldier(0);
                     if let Some(pe) = self.players.get_mut(player as usize) {
                         pe.soldiers_recruited += 1;
                     }
@@ -1468,6 +1502,11 @@ impl Economy {
                 None => h.write_bool(false),
             }
             h.write_u8(b.soldiers);
+            h.write_u32(b.garrison.len() as u32);
+            for &r in &b.garrison {
+                h.write_u8(r);
+            }
+            h.write_bool(b.gold_supply);
             h.write_u8(b.ammo);
             h.write_u8(b.shipyard_mode as u8);
             h.write_bool(b.smith_next_shield);

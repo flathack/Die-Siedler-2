@@ -318,6 +318,21 @@ void main() {
   } else if (i_kind > 14.5 && i_kind < 15.5) {
     // Geologist resource sign
     sizePx = vec2(22.0, 28.0) * i_scale;
+  } else if (i_kind > 15.5 && i_kind < 16.5) {
+    // Visible border stone
+    sizePx = vec2(18.0, 26.0) * i_scale;
+  } else if (i_kind > 16.5 && i_kind < 17.5) {
+    // Smoking ruin
+    sizePx = vec2(52.0, 62.0) * i_scale;
+  } else if (i_kind > 17.5 && i_kind < 18.5) {
+    // 1v1 flag duel crossed swords
+    sizePx = vec2(26.0, 26.0) * i_scale;
+  } else if (i_kind > 18.5 && i_kind < 19.5) {
+    // Catapult projectile
+    sizePx = vec2(14.0, 14.0) * i_scale;
+  } else if (i_kind > 19.5 && i_kind < 20.5) {
+    // Fog-of-war remembered ghost building
+    sizePx = vec2(72.0, 82.0) * i_scale;
   }
 
   float anchorShift = (i_kind > 5.5 && i_kind < 7.5) ? -0.15 : -0.85;
@@ -809,6 +824,92 @@ void main() {
         return;
       }
       outColor = vec4(board, 1.0);
+      return;
+    }
+    discard;
+  }
+
+  if (v_kind > 15.5 && v_kind < 16.5) {
+    // Kind 16: visible border stone obelisk with player-colored band
+    float w = v_variant > 2.5 ? 0.42 : (v_variant > 1.5 ? 0.36 : 0.30);
+    bool body = abs(p.x) < w && p.y > -0.55 && p.y < 0.86;
+    bool cap = p.y >= -0.78 && p.y < -0.48 && abs(p.x) < w * 0.75;
+    if (body || cap) {
+      vec3 stone = vec3(0.62, 0.64, 0.68) * (p.x < 0.0 ? 1.08 : 0.82);
+      if (p.y > 0.20 && p.y < 0.40) {
+        vec3 team = v_variant < 1.5 ? vec3(0.86, 0.22, 0.18)
+                  : (v_variant < 2.5 ? vec3(0.24, 0.44, 0.88)
+                  : (v_variant < 3.5 ? vec3(0.92, 0.74, 0.20) : vec3(0.26, 0.72, 0.42)));
+        stone = team;
+      }
+      outColor = vec4(stone, 1.0);
+      return;
+    }
+    discard;
+  }
+
+  if (v_kind > 16.5 && v_kind < 17.5) {
+    // Kind 17: burning ruin with animated rising smoke
+    float rubble = length(vec2(p.x * 0.80, (p.y - 0.55) * 1.9));
+    if (rubble < 0.62) {
+      vec3 charred = v_variant > 0.5 ? vec3(0.30, 0.20, 0.15) : vec3(0.25, 0.22, 0.20);
+      outColor = vec4(charred * (0.95 - p.y * 0.25), 1.0);
+      return;
+    }
+    // Smoke puffs
+    for (int i = 0; i < 3; i++) {
+      float fi = float(i);
+      float rise = fract(u_timeSec * (0.22 + fi * 0.07) + fi * 0.31);
+      vec2 c = vec2(sin(fi * 2.1 + u_timeSec * 0.7) * 0.16, -0.20 - rise * 0.65);
+      float r = 0.18 + rise * 0.24;
+      float d = length((p - c) * vec2(1.3, 1.0));
+      if (d < r) {
+        float alpha = (1.0 - rise) * 0.60 * smoothstep(r, r * 0.4, d);
+        outColor = vec4(0.20, 0.19, 0.18, alpha);
+        return;
+      }
+    }
+    discard;
+  }
+
+  if (v_kind > 17.5 && v_kind < 18.5) {
+    // Kind 18: crossed swords for an active 1v1 flag duel
+    bool blade1 = abs(p.x - p.y) < 0.10 && abs(p.x) < 0.58 && abs(p.y) < 0.58;
+    bool blade2 = abs(p.x + p.y) < 0.10 && abs(p.x) < 0.58 && abs(p.y) < 0.58;
+    if (blade1 || blade2) {
+      vec3 steel = vec3(0.86, 0.88, 0.92) * (1.0 - p.y * 0.15);
+      outColor = vec4(steel, 1.0);
+      return;
+    }
+    if (abs(p.x) < 0.11 && abs(p.y + 0.58) < 0.10) {
+      outColor = vec4(v_variant < 0.5 ? vec3(0.86, 0.24, 0.20) : vec3(0.24, 0.46, 0.88), 1.0);
+      return;
+    }
+    discard;
+  }
+
+  if (v_kind > 18.5 && v_kind < 19.5) {
+    // Kind 19: ballistic stone projectile
+    float ball = length(p);
+    if (ball < 0.72) {
+      vec3 stone = vec3(0.46, 0.45, 0.43) * (1.05 - ball * 0.35 - p.y * 0.15);
+      outColor = vec4(stone, 1.0);
+      return;
+    }
+    discard;
+  }
+
+  if (v_kind > 19.5 && v_kind < 20.5) {
+    // Kind 20: frozen ghost building remembered in explored fog of war
+    bool tower = v_variant > 26.5 && v_variant < 31.5;
+    float w = tower ? 0.42 : 0.62;
+    float top = tower ? -0.34 : -0.02;
+    bool body = abs(p.x) < w && p.y > top && p.y < 0.78;
+    float roofTop = tower ? -0.78 : -0.68;
+    float roofHalf = (w + 0.06) * ((p.y - roofTop) / (top - roofTop + 0.05));
+    bool roof = p.y >= roofTop && p.y <= top + 0.04 && abs(p.x) <= roofHalf;
+    if (body || roof) {
+      outColor = vec4(0.50, 0.62, 0.74, 0.55);
       return;
     }
     discard;

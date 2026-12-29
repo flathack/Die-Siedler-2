@@ -5,6 +5,7 @@ pub mod economy;
 pub mod hash;
 pub mod hex;
 pub mod logistics;
+pub mod military;
 pub mod nation;
 pub mod outdoor;
 pub mod rng;
@@ -25,6 +26,12 @@ pub use logistics::{
     RoadAgent, RoadAgentKind, RoadAgentTask, RoadKind, RoadSegment, RoadSlope, WareDestination,
     build_road_auto, build_road_steps, compute_next_hop_road, demolish_flag, demolish_road,
     place_flag_entity, road_edge_slopes, spawn_ware_at_flag, step_logistics_tick,
+};
+pub use military::{
+    CATAPULT_HIT_PERCENT, CATAPULT_RANGE_EDGES, CatapultShot, DUEL_EXCHANGE_TICKS, Duel,
+    DuelOutcome, MAX_SOLDIER_RANK, MilitarySliders, MilitaryState, MilitaryStats, PlayerView,
+    RUIN_SMOKE_TICKS, RememberedBuilding, Ruin, SOLDIER_RANKS_DE, VisibilityLevel, fire_catapult,
+    launch_attack, launch_duel_with_pools, recompute_territory, step_military_tick,
 };
 pub use nation::NationPalette;
 pub use outdoor::{
