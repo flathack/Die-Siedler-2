@@ -1,5 +1,7 @@
 //! Deterministic simulation world and fixed-timestep command loop.
 
+use crate::building::BuildingKind;
+use crate::economy::Economy;
 use crate::hash::CanonicalHasher;
 use crate::hex::{HexDir, HexNode, step_toroidal};
 use crate::logistics::{
@@ -8,6 +10,7 @@ use crate::logistics::{
 };
 use crate::rng::DeterministicRng;
 use crate::sites::{BuildingSite, recompute_all_sites};
+use crate::ware::{StorageItem, Tool};
 use crate::wares::{WarePriorityGroup, WareType};
 use s2_formats::{LandscapeType, UndergroundResource, WldMap};
 use serde::{Deserialize, Serialize};
@@ -89,6 +92,34 @@ pub enum SimCommand {
     CycleTreeGrowthBoost {
         node: HexNode,
     },
+    PlaceBuilding {
+        player: u8,
+        kind: BuildingKind,
+        node: HexNode,
+    },
+    SetToolOrder {
+        player: u8,
+        tool: Tool,
+        desired: u16,
+    },
+    RaiseToolPriority {
+        player: u8,
+        tool: Tool,
+    },
+    SetStorageLock {
+        building_id: u32,
+        item: StorageItem,
+        locked: bool,
+    },
+    SetStorageRelease {
+        building_id: u32,
+        item: StorageItem,
+        release: bool,
+    },
+    SetShipyardMode {
+        building_id: u32,
+        build_ships: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,6 +142,8 @@ pub struct SimWorld {
     pub hq_nodes: Vec<(u8, Nation, HexNode)>,
     pub critters: Vec<Critter>,
     pub logistics: LogisticsNetwork,
+    #[serde(default)]
+    pub economy: Economy,
 }
 
 impl SimWorld {
@@ -341,6 +374,7 @@ impl SimWorld {
             hq_nodes: vec![(0, Nation::Romans, p0_hq), (1, Nation::Vikings, p1_hq)],
             critters,
             logistics,
+            economy: Economy::new(),
         };
         recompute_all_sites(&mut world, None);
         world
@@ -356,7 +390,7 @@ impl SimWorld {
         let heights = map.blocks.heights.clone();
         let mut tri_up = Vec::with_capacity(count);
         let mut tri_down = Vec::with_capacity(count);
-        let mut harbor_spots = vec![false; count];
+        let mut harbor_spots = Vec::with_capacity(count);
         let mut resources = Vec::with_capacity(count);
         for i in 0..count {
             tri_up.push(map_wld_texture_to_biome(
@@ -367,8 +401,8 @@ impl SimWorld {
                 map.blocks.tex_down[i] & 0x3F,
                 map.landscape,
             ));
-            harbor_spots[i] =
-                (map.blocks.tex_up[i] & 0x40) != 0 || (map.blocks.tex_down[i] & 0x40) != 0;
+            harbor_spots
+                .push((map.blocks.tex_up[i] & 0x40) != 0 || (map.blocks.tex_down[i] & 0x40) != 0);
             resources.push(UndergroundResource::decode(map.blocks.resources[i]));
         }
 
@@ -452,6 +486,7 @@ impl SimWorld {
             hq_nodes,
             critters,
             logistics,
+            economy: Economy::new(),
         };
         recompute_all_sites(&mut world, None);
         world
@@ -506,6 +541,64 @@ impl SimWorld {
                     }
                 }
             }
+            SimCommand::PlaceBuilding { player, kind, node } => {
+                if node.x >= self.width || node.y >= self.height {
+                    return;
+                }
+                if self.economy.player(player).is_none() {
+                    return;
+                }
+                let idx = node.index(self.width);
+                let site = self.building_sites[idx];
+                if !kind.can_place_on(site)
+                    || self.economy.has_building_at(node)
+                    || self.flags[idx]
+                    || self.granite[idx] > 0
+                {
+                    return;
+                }
+                if self.hq_nodes.iter().any(|&(_, _, hq)| hq == node) {
+                    return;
+                }
+                self.economy.queue_building(player, kind, node);
+            }
+            SimCommand::SetToolOrder {
+                player,
+                tool,
+                desired,
+            } => {
+                self.economy.set_tool_order(player, tool, desired);
+            }
+            SimCommand::RaiseToolPriority { player, tool } => {
+                self.economy.raise_tool_priority(player, tool);
+            }
+            SimCommand::SetStorageLock {
+                building_id,
+                item,
+                locked,
+            } => {
+                self.economy.set_storage_lock(building_id, item, locked);
+            }
+            SimCommand::SetStorageRelease {
+                building_id,
+                item,
+                release,
+            } => {
+                self.economy.set_storage_release(building_id, item, release);
+            }
+            SimCommand::SetShipyardMode {
+                building_id,
+                build_ships,
+            } => {
+                self.economy.set_shipyard_mode(
+                    building_id,
+                    if build_ships {
+                        crate::building::ShipyardMode::TransportShips
+                    } else {
+                        crate::building::ShipyardMode::Rowboats
+                    },
+                );
+            }
         }
     }
 
@@ -547,6 +640,11 @@ impl SimWorld {
         }
         // 3. Advance physical road carriers, pack donkeys, rowboats, and flag routing
         step_logistics_tick(self);
+
+        // 4. Optional settlement economy (inactive/empty for the golden 10k benchmark)
+        if !self.economy.is_empty() {
+            self.economy.step(w, h);
+        }
     }
 
     pub fn step_ticks(&mut self, count: u32) {
@@ -612,6 +710,10 @@ impl SimWorld {
             h.write_u8(c.species);
         }
         self.logistics.hash_into(&mut h);
+        if !self.economy.is_empty() {
+            h.write_u8(0xEC);
+            self.economy.hash_into(&mut h);
+        }
         h.finish()
     }
 }

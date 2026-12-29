@@ -4,8 +4,8 @@
 //! and sub-tick (`alpha`) entity interpolation.
 
 use s2_sim::{
-    BiomeKind, BuildingSite, HexDir, HexNode, RoadAgent, RoadAgentKind, RoadAgentTask, RoadKind,
-    SimWorld, step_toroidal,
+    BiomeKind, BuildingSite, HexDir, HexNode, PlacementClass, RoadAgent, RoadAgentKind,
+    RoadAgentTask, RoadKind, SimWorld, step_toroidal,
 };
 use serde::{Deserialize, Serialize};
 
@@ -686,6 +686,41 @@ pub fn build_entity_instances(world: &SimWorld, alpha: f32, show_building_sites:
         if let Some(donkey) = &road.donkey_agent {
             push_road_agent_instance(&mut out, world, &road.nodes, donkey, road.owner, a, 4.5);
         }
+    }
+
+    // Economy buildings (kind = 11.0): `variant` = building kind, `dir` = nation,
+    // `owner` = player. Construction sites render smaller before completion.
+    for b in &world.economy.buildings {
+        let idx = b.node.index(w);
+        if b.node.x >= w || b.node.y >= h {
+            continue;
+        }
+        let pos = node_world_pos(b.node.x, b.node.y, world.heights[idx]);
+        let nation = world
+            .economy
+            .player(b.player)
+            .map(|p| p.nation as u8 as f32)
+            .unwrap_or(0.0);
+        let base_scale = match b.kind.placement_class() {
+            PlacementClass::Any => 1.25,
+            PlacementClass::Castle => 1.12,
+            PlacementClass::House | PlacementClass::Harbor | PlacementClass::Mine => 0.92,
+            PlacementClass::Hut => 0.72,
+        };
+        let scale = if b.built {
+            base_scale
+        } else {
+            base_scale * 0.55
+        };
+        out.extend_from_slice(&[
+            pos.0,
+            pos.1,
+            11.0,
+            b.kind as u8 as f32,
+            nation,
+            b.player as f32,
+            scale,
+        ]);
     }
 
     out
