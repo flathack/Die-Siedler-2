@@ -9,8 +9,12 @@ export default defineConfig({
     assetsInlineLimit: 0,
   },
   server: {
+    allowedHosts: true,
     fs: {
       strict: true,
     },
+  },
+  preview: {
+    allowedHosts: true,
   },
 });
