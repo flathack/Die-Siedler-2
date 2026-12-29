@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="de">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lokaler Dateiimport</title>
+<style>
+  body { font: 1rem/1.6 system-ui; margin: 8vh auto; max-width: 40rem; padding: 1rem; color: #23392d }
+  main { border: 2px dashed #648672; border-radius: 1rem; padding: 2rem; background: #f5faf6 }
+  button, input, output { margin-block: .6rem; font: inherit; max-width: 100% }
+  output { display: block; font-weight: bold }
+</style>
+<main>
+  <h1>Lokaler Dateiimport</h1>
+  <p>Ziehe einen Ordner hierher oder wähle ihn aus. Die Dateien bleiben in diesem Browser. Ein erfolgreicher Import ersetzt die bisherige Auswahl.</p>
+  <button data-picker hidden>Ordner öffnen</button>
+  <label>Ordner auswählen <input type="file" webkitdirectory multiple></label>
+  <output aria-live="polite"></output>
+  <button data-clear>Lokale Dateien löschen</button>
+</main>
+<script type="module">
+  import { mountLocalImport } from "./src/local-import.ts";
+  mountLocalImport(document.querySelector("main"));
+</script>
+</html>
