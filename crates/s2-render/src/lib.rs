@@ -1,7 +1,10 @@
 //! GPU terrain mesh generator (Gouraud-shaded Up/Down triangle grid), camera math,
 //! 3D height ray picking, and sub-tick entity interpolation.
 
-use s2_sim::{BiomeKind, BuildingSite, HexDir, HexNode, SimWorld, step_toroidal};
+use s2_sim::{
+    BiomeKind, BuildingSite, HexDir, HexNode, RoadAgent, RoadAgentKind, RoadAgentTask, RoadKind,
+    SimWorld, step_toroidal,
+};
 use serde::{Deserialize, Serialize};
 
 pub const TILE_WIDTH: f32 = 56.0;
@@ -223,6 +226,78 @@ fn push_vertex(
     ]);
 }
 
+/// Builds 3D terrain-hugging road, donkey-road, and waterway ribbons along hex edges.
+pub fn build_road_mesh(world: &SimWorld) -> Vec<f32> {
+    let w = world.width;
+    let mut out = Vec::with_capacity(world.logistics.roads.len() * 18 * TERRAIN_VERTEX_FLOATS);
+
+    for road in world.logistics.roads.values() {
+        let (rgb, half_width) = match road.kind {
+            RoadKind::Normal => ((0.64, 0.50, 0.32), 4.2f32),
+            RoadKind::DonkeyRoad => ((0.76, 0.72, 0.64), 6.2f32),
+            RoadKind::Waterway => ((0.38, 0.72, 0.88), 3.4f32),
+        };
+        let water_flag = if road.kind == RoadKind::Waterway {
+            1.0
+        } else {
+            0.0
+        };
+
+        for pair in road.nodes.windows(2) {
+            let p0 = node_world_pos(pair[0].x, pair[0].y, world.heights[pair[0].index(w)]);
+            let p1 = node_world_pos(pair[1].x, pair[1].y, world.heights[pair[1].index(w)]);
+            if (p1.0 - p0.0).abs() > TILE_WIDTH * 3.0 || (p1.1 - p0.1).abs() > TILE_HEIGHT * 3.0 {
+                continue;
+            }
+            let dx = p1.0 - p0.0;
+            let dy = p1.1 - p0.1;
+            let len = (dx * dx + dy * dy).sqrt().max(1.0);
+            let nx = (-dy / len) * half_width;
+            let ny = (dx / len) * half_width;
+
+            let v0 = (p0.0 + nx, p0.1 + ny);
+            let v1 = (p0.0 - nx, p0.1 - ny);
+            let v2 = (p1.0 + nx, p1.1 + ny);
+            let v3 = (p1.0 - nx, p1.1 - ny);
+
+            let shade = compute_gouraud_shade(world, pair[0]);
+            push_vertex(&mut out, v0, rgb, shade, 20.0, water_flag, (0.2, 0.2));
+            push_vertex(
+                &mut out,
+                v1,
+                rgb,
+                shade * 0.92,
+                20.0,
+                water_flag,
+                (0.8, 0.2),
+            );
+            push_vertex(&mut out, v2, rgb, shade, 20.0, water_flag, (0.2, 0.8));
+
+            push_vertex(&mut out, v2, rgb, shade, 20.0, water_flag, (0.2, 0.8));
+            push_vertex(
+                &mut out,
+                v1,
+                rgb,
+                shade * 0.92,
+                20.0,
+                water_flag,
+                (0.8, 0.2),
+            );
+            push_vertex(
+                &mut out,
+                v3,
+                rgb,
+                shade * 0.92,
+                20.0,
+                water_flag,
+                (0.8, 0.8),
+            );
+        }
+    }
+
+    out
+}
+
 /// Builds sub-tick interpolated sprite instances (`alpha` in `0.0..=1.0`) for trees, granite,
 /// optional building-site overlay icons, flags, HQs, and critters.
 pub fn build_entity_instances(world: &SimWorld, alpha: f32, show_building_sites: bool) -> Vec<f32> {
@@ -295,7 +370,102 @@ pub fn build_entity_instances(world: &SimWorld, alpha: f32, show_building_sites:
         out.extend_from_slice(&[ix, iy, 4.0, c.species as f32, c.dir as u8 as f32, 0.0, 0.85]);
     }
 
+    // 5. Physical wares stacked around Flag bases (up to 8 slots, kind = 7.0)
+    const SLOT_OFFSETS: [(f32, f32); 8] = [
+        (-9.0, 3.0),
+        (9.0, 3.0),
+        (-13.0, -2.0),
+        (13.0, -2.0),
+        (-6.0, 7.0),
+        (6.0, 7.0),
+        (-5.0, -6.0),
+        (5.0, -6.0),
+    ];
+    for flag in world.logistics.flags.values() {
+        let base = node_world_pos(flag.node.x, flag.node.y, world.heights[flag.node.index(w)]);
+        for (slot_i, ware) in flag.slots.iter().take(8).enumerate() {
+            let (ox, oy) = SLOT_OFFSETS[slot_i];
+            out.extend_from_slice(&[
+                base.0 + ox,
+                base.1 + oy,
+                7.0,
+                ware.ware as u8 as f32,
+                0.0,
+                flag.owner as f32,
+                1.0,
+            ]);
+        }
+    }
+
+    // 6. Sub-tick interpolated Carriers (kind=8), Pack Donkeys (kind=9), and Rowboats (kind=10)
+    for road in world.logistics.roads.values() {
+        push_road_agent_instance(
+            &mut out,
+            world,
+            &road.nodes,
+            &road.primary_agent,
+            road.owner,
+            a,
+            0.0,
+        );
+        if let Some(donkey) = &road.donkey_agent {
+            push_road_agent_instance(&mut out, world, &road.nodes, donkey, road.owner, a, 4.5);
+        }
+    }
+
     out
+}
+
+fn push_road_agent_instance(
+    out: &mut Vec<f32>,
+    world: &SimWorld,
+    nodes: &[HexNode],
+    agent: &RoadAgent,
+    owner: u8,
+    alpha: f32,
+    lateral_offset: f32,
+) {
+    if nodes.len() < 2 {
+        return;
+    }
+    let max_p = ((nodes.len() - 1) * 1000) as f32;
+    let interp_p = ((agent.prev_pos_permille as f32)
+        + ((agent.pos_permille as f32) - (agent.prev_pos_permille as f32)) * alpha)
+        .clamp(0.0, max_p);
+
+    let edge_idx = ((interp_p / 1000.0).floor() as usize).min(nodes.len() - 2);
+    let local_t = (interp_p - (edge_idx as f32) * 1000.0) / 1000.0;
+
+    let n0 = nodes[edge_idx];
+    let n1 = nodes[edge_idx + 1];
+    let p0 = node_world_pos(n0.x, n0.y, world.heights[n0.index(world.width)]);
+    let p1 = node_world_pos(n1.x, n1.y, world.heights[n1.index(world.width)]);
+    if (p1.0 - p0.0).abs() > TILE_WIDTH * 3.0 || (p1.1 - p0.1).abs() > TILE_HEIGHT * 3.0 {
+        return;
+    }
+
+    let ix = p0.0 + (p1.0 - p0.0) * local_t + lateral_offset;
+    let iy = p0.1 + (p1.1 - p0.1) * local_t;
+
+    let kind_id = match agent.kind {
+        RoadAgentKind::Carrier => 8.0,
+        RoadAgentKind::PackDonkey => 9.0,
+        RoadAgentKind::Rowboat => 10.0,
+    };
+    let carried_variant = match &agent.task {
+        RoadAgentTask::Carrying { ware, .. } => (ware.ware as u8 as f32) + 1.0,
+        _ => 0.0,
+    };
+
+    out.extend_from_slice(&[
+        ix,
+        iy,
+        kind_id,
+        carried_variant,
+        agent.facing as u8 as f32,
+        owner as f32,
+        1.0,
+    ]);
 }
 
 /// Exact 3D height-aware picking: finds the hex vertex closest to `(world_x, world_y)` accounting for vertex elevation.

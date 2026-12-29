@@ -46,8 +46,16 @@ export interface S2DebugApi {
   mapTitle: () => string;
   mapSize: () => { width: number; height: number };
   stepTicks: (count: number) => void;
-  placeFlag: (x: number, y: number) => void;
+  placeFlag: (x: number, y: number) => number;
+  flagIdAt: (x: number, y: number) => number;
+  buildRoadBetween: (fromFlagId: number, toX: number, toY: number, waterway?: boolean) => number;
+  buildRoadSteps: (fromFlagId: number, dirs: number[]) => number;
+  demolishRoad: (roadId: number) => boolean;
+  spawnWareBetweenFlags: (fromFlagId: number, toFlagId: number, wareId: number) => boolean;
   flagCount: () => number;
+  roadCount: () => number;
+  donkeyRoadCount: () => number;
+  deliveredWareCount: () => number;
   sampleCanvasStats: () => CanvasSampleStats;
   buildSampleWld: (title: string, width: number, height: number) => Uint8Array;
   importLocalAssets: (
@@ -97,6 +105,7 @@ async function bootstrap(): Promise<void> {
   const hudAssets = document.getElementById("hud-assets")!;
   const hudTick = document.getElementById("hud-tick")!;
   const hudFlags = document.getElementById("hud-flags")!;
+  const hudRoads = document.getElementById("hud-roads")!;
   const hudCursor = document.getElementById("hud-cursor")!;
   const hudHash = document.getElementById("hud-hash")!;
 
@@ -104,6 +113,11 @@ async function bootstrap(): Promise<void> {
     hudMapTitle.textContent = engine.map_title();
     hudTick.textContent = `Tick: ${engine.tick_count()}`;
     hudFlags.textContent = `Fahnen: ${engine.flag_count()}`;
+    const donkeyCnt = engine.donkey_road_count();
+    hudRoads.textContent =
+      donkeyCnt > 0
+        ? `Straßen: ${engine.road_count()} (Esel: ${donkeyCnt})`
+        : `Straßen: ${engine.road_count()}`;
     hudHash.textContent = `Hash: ${engine.state_hash_hex()}`;
   };
 
@@ -204,6 +218,7 @@ async function bootstrap(): Promise<void> {
   let isPanning = false;
   let lastMouseX = 0;
   let lastMouseY = 0;
+  let selectedRoadStartFlag = 0;
 
   canvas.addEventListener("contextmenu", (ev) => ev.preventDefault());
   canvas.addEventListener("mousedown", (ev) => {
@@ -211,11 +226,23 @@ async function bootstrap(): Promise<void> {
       isPanning = true;
       lastMouseX = ev.clientX;
       lastMouseY = ev.clientY;
+      selectedRoadStartFlag = 0;
     } else if (ev.button === 0) {
       const dpr = canvas.width / Math.max(1, canvas.clientWidth);
       const picked = engine.pick_screen_node(ev.offsetX * dpr, ev.offsetY * dpr);
-      engine.place_flag(0, picked[0], picked[1]);
-      hudFlags.textContent = `Fahnen: ${engine.flag_count()}`;
+      const existingFlag = engine.flag_id_at(picked[0], picked[1]);
+      if (selectedRoadStartFlag > 0 && existingFlag !== selectedRoadStartFlag) {
+        const rid = engine.build_road_between(0, selectedRoadStartFlag, picked[0], picked[1], false);
+        if (rid > 0) {
+          renderer.uploadRoads(engine.road_vertices());
+        }
+        selectedRoadStartFlag = 0;
+      } else if (existingFlag > 0) {
+        selectedRoadStartFlag = existingFlag;
+      } else {
+        engine.place_flag(0, picked[0], picked[1]);
+      }
+      syncHudText();
     }
   });
   window.addEventListener("mouseup", () => {
@@ -250,6 +277,7 @@ async function bootstrap(): Promise<void> {
   let lastFrameTime = performance.now();
 
   const renderNow = (alpha: number, timeSec: number) => {
+    renderer.uploadRoads(engine.road_vertices());
     const cam = engine.camera_state();
     const entities = engine.entity_instances(alpha);
     renderer.renderFrame(cam[0], cam[1], cam[2], cam[3], cam[4], entities, timeSec);
@@ -299,11 +327,36 @@ async function bootstrap(): Promise<void> {
       syncHudText();
     },
     placeFlag: (x: number, y: number) => {
-      engine.place_flag(0, x, y);
+      const fid = engine.place_flag(0, x, y);
       renderNow(0, performance.now() * 0.001);
       syncHudText();
+      return fid;
     },
+    flagIdAt: (x: number, y: number) => engine.flag_id_at(x, y),
+    buildRoadBetween: (fromFlagId: number, toX: number, toY: number, waterway = false) => {
+      const rid = engine.build_road_between(0, fromFlagId, toX, toY, waterway);
+      renderNow(0, performance.now() * 0.001);
+      syncHudText();
+      return rid;
+    },
+    buildRoadSteps: (fromFlagId: number, dirs: number[]) => {
+      const rid = engine.build_road_steps_u8(0, fromFlagId, new Uint8Array(dirs));
+      renderNow(0, performance.now() * 0.001);
+      syncHudText();
+      return rid;
+    },
+    demolishRoad: (roadId: number) => {
+      const ok = engine.demolish_road(roadId);
+      renderNow(0, performance.now() * 0.001);
+      syncHudText();
+      return ok;
+    },
+    spawnWareBetweenFlags: (fromFlagId: number, toFlagId: number, wareId: number) =>
+      engine.spawn_ware_between_flags(fromFlagId, toFlagId, wareId),
     flagCount: () => engine.flag_count(),
+    roadCount: () => engine.road_count(),
+    donkeyRoadCount: () => engine.donkey_road_count(),
+    deliveredWareCount: () => engine.delivered_ware_count(),
     sampleCanvasStats: () => renderer.sampleCanvasStats(),
     buildSampleWld: (title: string, width: number, height: number) =>
       wasm_build_clean_wld_sample(title, width, height),

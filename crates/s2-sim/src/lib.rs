@@ -2,17 +2,26 @@
 
 pub mod hash;
 pub mod hex;
+pub mod logistics;
 pub mod rng;
 pub mod sites;
+pub mod wares;
 pub mod world;
 
 pub use hash::CanonicalHasher;
 pub use hex::{HexDir, HexNode, step_clamped, step_toroidal};
+pub use logistics::{
+    DONKEY_UPGRADE_DELIVERIES, FlagNode, InTransitWare, LogisticsNetwork, MAX_FLAG_SLOTS,
+    RoadAgent, RoadAgentKind, RoadAgentTask, RoadKind, RoadSegment, RoadSlope, WareDestination,
+    build_road_auto, build_road_steps, compute_next_hop_road, demolish_flag, demolish_road,
+    place_flag_entity, road_edge_slopes, spawn_ware_at_flag, step_logistics_tick,
+};
 pub use rng::DeterministicRng;
 pub use sites::{
     BuildingSite, TerrainSiteClass, can_host_flag, evaluate_site, incident_triangles,
     recompute_all_sites,
 };
+pub use wares::{TransportPriorityConfig, WarePriorityGroup, WareType};
 pub use world::{
     BiomeKind, Critter, GOLDEN_10K_STATE_HASH, Nation, SIM_TICK_HZ, SIM_TICK_MS, SimCommand,
     SimWorld, run_10k_determinism_benchmark,

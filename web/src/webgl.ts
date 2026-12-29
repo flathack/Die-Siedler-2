@@ -126,13 +126,25 @@ void main() {
   } else if (i_kind > 4.5 && i_kind < 5.5) {
     // Granite boulder outcrop
     sizePx = vec2(30.0, 26.0) * i_scale;
-  } else if (i_kind > 5.5) {
+  } else if (i_kind > 5.5 && i_kind < 6.5) {
     // Building site overlay symbol centered on vertex
     sizePx = vec2(22.0, 22.0) * i_scale;
+  } else if (i_kind > 6.5 && i_kind < 7.5) {
+    // Flag ware bundle
+    sizePx = vec2(12.0, 10.0) * i_scale;
+  } else if (i_kind > 7.5 && i_kind < 8.5) {
+    // Settler Carrier
+    sizePx = vec2(20.0, 28.0) * i_scale;
+  } else if (i_kind > 8.5 && i_kind < 9.5) {
+    // Pack Donkey
+    sizePx = vec2(24.0, 22.0) * i_scale;
+  } else if (i_kind > 9.5) {
+    // Rowboat on waterway
+    sizePx = vec2(32.0, 20.0) * i_scale;
   }
 
   // Anchor sprite bottom-center at hex node position (or center for building-site badges)
-  float anchorShift = i_kind > 5.5 ? -0.15 : -0.85;
+  float anchorShift = (i_kind > 5.5 && i_kind < 7.5) ? -0.15 : -0.85;
   vec2 offsetWorld = vec2(a_quad.x * sizePx.x * 0.5, (a_quad.y + anchorShift) * sizePx.y * 0.5);
   vec2 worldPt = i_worldPos + offsetWorld;
   vec2 screenPx = (worldPt - u_camCenter) * u_camZoom + u_viewport * 0.5;
@@ -250,50 +262,114 @@ void main() {
     discard;
   }
 
-  // Kind 6: Authentic Settlers II Building-Site Overlay Symbols
-  // v_variant: 1=Flag, 2=Mine, 3=Hut, 4=House, 5=Castle, 6=Harbor
-  if (v_variant < 1.5) {
-    // Flag site: golden flag Pennant + post
-    if (abs(p.x + 0.18) < 0.08 && abs(p.y) < 0.62) {
-      outColor = vec4(0.95, 0.84, 0.35, 1.0);
-      return;
+  if (v_kind < 6.5) {
+    // Kind 6: Authentic Settlers II Building-Site Overlay Symbols
+    // v_variant: 1=Flag, 2=Mine, 3=Hut, 4=House, 5=Castle, 6=Harbor
+    if (v_variant < 1.5) {
+      if (abs(p.x + 0.18) < 0.08 && abs(p.y) < 0.62) {
+        outColor = vec4(0.95, 0.84, 0.35, 1.0);
+        return;
+      }
+      if (p.x >= -0.10 && p.x <= 0.48 && p.y >= -0.58 && p.y <= -0.10) {
+        outColor = vec4(0.98, 0.78, 0.18, 1.0);
+        return;
+      }
+      discard;
     }
-    if (p.x >= -0.10 && p.x <= 0.48 && p.y >= -0.58 && p.y <= -0.10) {
-      outColor = vec4(0.98, 0.78, 0.18, 1.0);
+    if (v_variant < 2.5) {
+      bool arch = abs(p.x) < 0.56 && p.y > -0.45 && p.y < 0.55 && (abs(p.x) > 0.36 || p.y < -0.22);
+      bool pick = abs(p.x - p.y * 0.7) < 0.11 && abs(p.y) < 0.48;
+      if (arch || pick) {
+        outColor = vec4(0.95, 0.66, 0.22, 1.0);
+        return;
+      }
+      discard;
+    }
+    if (v_variant < 5.5) {
+      float scaleW = v_variant < 3.5 ? 0.38 : (v_variant < 4.5 ? 0.54 : 0.72);
+      bool baseBox = abs(p.x) < scaleW && p.y >= 0.0 && p.y <= 0.62;
+      bool roofTri = p.y >= -0.56 && p.y < 0.02 && abs(p.x) <= scaleW * ((p.y + 0.58) / 0.60);
+      bool turret = v_variant > 4.5 && abs(abs(p.x) - 0.56) < 0.16 && p.y >= -0.48 && p.y <= 0.62;
+      if (baseBox || roofTri || turret) {
+        vec3 badgeCol = v_variant > 4.5 ? vec3(1.0, 0.88, 0.36) : vec3(0.94, 0.82, 0.44);
+        float rim = (abs(p.x) > scaleW - 0.10 || p.y > 0.50) ? 0.72 : 1.05;
+        outColor = vec4(badgeCol * rim, 1.0);
+        return;
+      }
+      discard;
+    }
+    float ring = abs(length(p) - 0.62);
+    bool crossV = abs(p.x) < 0.10 && abs(p.y) < 0.52;
+    bool crossH = abs(p.y + 0.12) < 0.09 && abs(p.x) < 0.38;
+    if (ring < 0.11 || crossV || crossH) {
+      outColor = vec4(0.32, 0.84, 1.0, 1.0);
       return;
     }
     discard;
   }
-  if (v_variant < 2.5) {
-    // Mine site: crossed pickaxe / timber mine portal in iron-gold
-    bool arch = abs(p.x) < 0.56 && p.y > -0.45 && p.y < 0.55 && (abs(p.x) > 0.36 || p.y < -0.22);
-    bool pick = abs(p.x - p.y * 0.7) < 0.11 && abs(p.y) < 0.48;
-    if (arch || pick) {
-      outColor = vec4(0.95, 0.66, 0.22, 1.0);
+
+  if (v_kind < 7.5) {
+    // Kind 7: Isometric Ware Bundle stacked at Flag slot
+    if (abs(p.x) < 0.68 && abs(p.y) < 0.58) {
+      vec3 wcol = mod(v_variant, 3.0) < 1.0
+        ? vec3(0.76, 0.56, 0.28)
+        : (mod(v_variant, 3.0) < 2.0 ? vec3(0.78, 0.77, 0.74) : vec3(0.92, 0.78, 0.24));
+      outColor = vec4(wcol * (0.95 - p.y * 0.2), 1.0);
       return;
     }
     discard;
   }
-  if (v_variant < 5.5) {
-    // Hut (3), House (4), Castle (5): progressive house/turret silhouette in bright parchment-gold
-    float scaleW = v_variant < 3.5 ? 0.38 : (v_variant < 4.5 ? 0.54 : 0.72);
-    bool baseBox = abs(p.x) < scaleW && p.y >= 0.0 && p.y <= 0.62;
-    bool roofTri = p.y >= -0.56 && p.y < 0.02 && abs(p.x) <= scaleW * ((p.y + 0.58) / 0.60);
-    bool turret = v_variant > 4.5 && abs(abs(p.x) - 0.56) < 0.16 && p.y >= -0.48 && p.y <= 0.62;
-    if (baseBox || roofTri || turret) {
-      vec3 badgeCol = v_variant > 4.5 ? vec3(1.0, 0.88, 0.36) : vec3(0.94, 0.82, 0.44);
-      float rim = (abs(p.x) > scaleW - 0.10 || p.y > 0.50) ? 0.72 : 1.05;
-      outColor = vec4(badgeCol * rim, 1.0);
+
+  if (v_kind < 8.5) {
+    // Kind 8: Settler Carrier with tunic in faction color + carried ware above arms
+    float head = length((p - vec2(0.0, -0.52)) * vec2(2.2, 2.2));
+    bool tunic = abs(p.x) < 0.34 && p.y >= -0.26 && p.y <= 0.45;
+    float stride = sin(u_timeSec * 12.0) * 0.12;
+    bool legs = (abs(p.x - 0.14 - stride) < 0.09 || abs(p.x + 0.14 + stride) < 0.09) && p.y > 0.42 && p.y < 0.88;
+    if (v_variant > 0.5 && abs(p.x) < 0.30 && p.y >= -0.34 && p.y <= -0.02) {
+      outColor = vec4(0.86, 0.68, 0.34, 1.0);
+      return;
+    }
+    if (head < 0.52) {
+      outColor = vec4(0.92, 0.74, 0.58, 1.0);
+      return;
+    }
+    if (tunic) {
+      vec3 team = v_owner < 0.5 ? vec3(0.22, 0.48, 0.90) : vec3(0.90, 0.74, 0.20);
+      outColor = vec4(team * (1.0 - p.x * 0.2), 1.0);
+      return;
+    }
+    if (legs) {
+      outColor = vec4(0.38, 0.26, 0.16, 1.0);
       return;
     }
     discard;
   }
-  // Harbor site (6): royal blue & gold anchor emblem
-  float ring = abs(length(p) - 0.62);
-  bool crossV = abs(p.x) < 0.10 && abs(p.y) < 0.52;
-  bool crossH = abs(p.y + 0.12) < 0.09 && abs(p.x) < 0.38;
-  if (ring < 0.11 || crossV || crossH) {
-    outColor = vec4(0.32, 0.84, 1.0, 1.0);
+
+  if (v_kind < 9.5) {
+    // Kind 9: Pack Donkey with saddlebags
+    float body = length((p - vec2(0.0, 0.10)) * vec2(1.15, 1.8));
+    float neck = length((p - vec2(0.42, -0.25)) * vec2(2.0, 1.6));
+    bool ears = abs(p.x - 0.48) < 0.08 && p.y >= -0.68 && p.y <= -0.38;
+    if (v_variant > 0.5 && abs(p.x) < 0.28 && p.y >= -0.26 && p.y <= 0.10) {
+      outColor = vec4(0.82, 0.60, 0.26, 1.0);
+      return;
+    }
+    if (body < 0.75 || neck < 0.55 || ears) {
+      outColor = vec4(vec3(0.56, 0.53, 0.50) * (0.95 - p.y * 0.18), 1.0);
+      return;
+    }
+    discard;
+  }
+
+  // Kind 10: Wooden Rowboat with oarsman on Waterway
+  float hull = length((p - vec2(0.0, 0.22)) * vec2(0.95, 2.3));
+  if (hull < 0.82 && p.y > -0.05) {
+    outColor = vec4(vec3(0.52, 0.34, 0.18) * (1.0 - p.y * 0.2), 1.0);
+    return;
+  }
+  if (abs(p.x) < 0.22 && p.y >= -0.45 && p.y <= 0.05) {
+    outColor = vec4(0.22, 0.48, 0.90, 1.0);
     return;
   }
   discard;
@@ -315,6 +391,10 @@ export class WebGl2Renderer {
   private readonly terrainVao: WebGLVertexArrayObject;
   private readonly terrainVbo: WebGLBuffer;
   private terrainVertexCount = 0;
+
+  private readonly roadVao: WebGLVertexArrayObject;
+  private readonly roadVbo: WebGLBuffer;
+  private roadVertexCount = 0;
 
   private readonly spriteVao: WebGLVertexArrayObject;
   private readonly spriteQuadVbo: WebGLBuffer;
@@ -355,6 +435,27 @@ export class WebGl2Renderer {
 
     this.terrainVao = tVao;
     this.terrainVbo = tVbo;
+
+    // Road 3D ribbon VAO (same 10-float vertex layout)
+    const rVao = gl.createVertexArray()!;
+    const rVbo = gl.createBuffer()!;
+    gl.bindVertexArray(rVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, rVbo);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, stride, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, stride, 2 * 4);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 1, gl.FLOAT, false, stride, 5 * 4);
+    gl.enableVertexAttribArray(3);
+    gl.vertexAttribPointer(3, 1, gl.FLOAT, false, stride, 6 * 4);
+    gl.enableVertexAttribArray(4);
+    gl.vertexAttribPointer(4, 1, gl.FLOAT, false, stride, 7 * 4);
+    gl.enableVertexAttribArray(5);
+    gl.vertexAttribPointer(5, 2, gl.FLOAT, false, stride, 8 * 4);
+    gl.bindVertexArray(null);
+    this.roadVao = rVao;
+    this.roadVbo = rVbo;
 
     // Sprite instanced VAO
     const sVao = gl.createVertexArray()!;
@@ -413,6 +514,13 @@ export class WebGl2Renderer {
     this.terrainVertexCount = Math.floor(vertices.length / 10);
   }
 
+  public uploadRoads(vertices: Float32Array): void {
+    const gl = this.gl;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.roadVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.DYNAMIC_DRAW);
+    this.roadVertexCount = Math.floor(vertices.length / 10);
+  }
+
   public renderFrame(
     camCenterX: number,
     camCenterY: number,
@@ -436,6 +544,11 @@ export class WebGl2Renderer {
 
       gl.bindVertexArray(this.terrainVao);
       gl.drawArrays(gl.TRIANGLES, 0, this.terrainVertexCount);
+
+      if (this.roadVertexCount > 0) {
+        gl.bindVertexArray(this.roadVao);
+        gl.drawArrays(gl.TRIANGLES, 0, this.roadVertexCount);
+      }
     }
 
     // 2. Draw sub-tick interpolated isometric sprite instances
@@ -492,9 +605,11 @@ export class WebGl2Renderer {
   public dispose(): void {
     const gl = this.gl;
     gl.deleteBuffer(this.terrainVbo);
+    gl.deleteBuffer(this.roadVbo);
     gl.deleteBuffer(this.spriteQuadVbo);
     gl.deleteBuffer(this.spriteInstVbo);
     gl.deleteVertexArray(this.terrainVao);
+    gl.deleteVertexArray(this.roadVao);
     gl.deleteVertexArray(this.spriteVao);
     gl.deleteProgram(this.terrainProg);
     gl.deleteProgram(this.spriteProg);

@@ -2,8 +2,13 @@
 
 use crate::hash::CanonicalHasher;
 use crate::hex::{HexDir, HexNode, step_toroidal};
+use crate::logistics::{
+    LogisticsNetwork, WareDestination, build_road_auto, build_road_steps, demolish_flag,
+    demolish_road, place_flag_entity, spawn_ware_at_flag, step_logistics_tick,
+};
 use crate::rng::DeterministicRng;
-use crate::sites::{BuildingSite, can_host_flag, recompute_all_sites};
+use crate::sites::{BuildingSite, recompute_all_sites};
+use crate::wares::{WarePriorityGroup, WareType};
 use s2_formats::{LandscapeType, UndergroundResource, WldMap};
 use serde::{Deserialize, Serialize};
 
@@ -55,8 +60,35 @@ pub struct Critter {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SimCommand {
-    PlaceFlag { player: u8, node: HexNode },
-    CycleTreeGrowthBoost { node: HexNode },
+    PlaceFlag {
+        player: u8,
+        node: HexNode,
+    },
+    BuildRoadSteps {
+        player: u8,
+        start_flag_id: u32,
+        dirs: Vec<HexDir>,
+    },
+    BuildRoadAuto {
+        player: u8,
+        start_flag_id: u32,
+        target_node: HexNode,
+        waterway: bool,
+    },
+    DemolishRoad {
+        road_id: u32,
+    },
+    DemolishFlag {
+        flag_id: u32,
+    },
+    SetTransportPriority {
+        player: u8,
+        group: WarePriorityGroup,
+        delta: i32,
+    },
+    CycleTreeGrowthBoost {
+        node: HexNode,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +110,7 @@ pub struct SimWorld {
     pub building_sites: Vec<BuildingSite>,
     pub hq_nodes: Vec<(u8, Nation, HexNode)>,
     pub critters: Vec<Critter>,
+    pub logistics: LogisticsNetwork,
 }
 
 impl SimWorld {
@@ -141,29 +174,57 @@ impl SimWorld {
             }
         }
 
-        // Flatten HQ plateaus for Player 0 (Romans) and Player 1 (Vikings)
+        // Flatten HQ plateaus for Player 0 (Romans) and Player 1 (Vikings) at natural local height
         let p0_hq = HexNode::new(w / 3, h / 2);
         let p1_hq = HexNode::new((w * 2) / 3, h / 2);
         for &hq in &[p0_hq, p1_hq] {
             let base_idx = hq.index(w);
-            heights[base_idx] = 10;
+            let hq_elev = heights[base_idx].clamp(8, 11);
+            heights[base_idx] = hq_elev;
             tree_age[base_idx] = 0;
             granite[base_idx] = 0;
             for dir in HexDir::ALL {
                 let n = step_toroidal(hq, dir, w, h);
                 let n_idx = n.index(w);
-                heights[n_idx] = 10;
+                heights[n_idx] = hq_elev;
                 tree_age[n_idx] = 0;
                 granite[n_idx] = 0;
                 for dir2 in HexDir::ALL {
                     let r2 = step_toroidal(n, dir2, w, h);
                     let r2_idx = r2.index(w);
-                    heights[r2_idx] = 10;
+                    heights[r2_idx] = hq_elev;
                     granite[r2_idx] = 0;
+                    for dir3 in HexDir::ALL {
+                        let r3 = step_toroidal(r2, dir3, w, h);
+                        let r3_idx = r3.index(w);
+                        heights[r3_idx] =
+                            heights[r3_idx].clamp(hq_elev.saturating_sub(3), hq_elev + 3);
+                        granite[r3_idx] = 0;
+                    }
                 }
             }
             let flag_node = step_toroidal(hq, HexDir::SouthEast, w, h);
             flags[flag_node.index(w)] = true;
+        }
+
+        // Deterministic slope-relaxation pass so no adjacent vertices exceed |dh| > 3
+        for _pass in 0..4 {
+            for y in 1..(h - 1) {
+                for x in 1..(w - 1) {
+                    let node = HexNode::new(x, y);
+                    let idx = node.index(w);
+                    if heights[idx] == 0 {
+                        continue;
+                    }
+                    for dir in HexDir::ALL {
+                        let nb = step_toroidal(node, dir, w, h);
+                        let nb_h = heights[nb.index(w)];
+                        if heights[idx] > nb_h + 3 {
+                            heights[idx] = nb_h + 3;
+                        }
+                    }
+                }
+            }
         }
 
         // Assign Up/Down triangle biomes from surrounding vertex elevations
@@ -248,6 +309,19 @@ impl SimWorld {
             }
         }
 
+        let mut logistics = LogisticsNetwork::new();
+        for (pid, &hq) in [(0u8, &p0_hq), (1u8, &p1_hq)] {
+            logistics.donkey_pool.insert(pid, 8);
+            logistics.rowboat_pool.insert(pid, 4);
+            let flag_node = step_toroidal(hq, HexDir::SouthEast, w, h);
+            let fid = logistics.next_flag_id;
+            logistics.next_flag_id += 1;
+            logistics.flags.insert(
+                fid,
+                crate::logistics::FlagNode::new(fid, pid, flag_node, true),
+            );
+        }
+
         let mut world = Self {
             tick: 0,
             width: w,
@@ -266,6 +340,7 @@ impl SimWorld {
             building_sites: vec![BuildingSite::None; count],
             hq_nodes: vec![(0, Nation::Romans, p0_hq), (1, Nation::Vikings, p1_hq)],
             critters,
+            logistics,
         };
         recompute_all_sites(&mut world, None);
         world
@@ -345,6 +420,19 @@ impl SimWorld {
             }
         }
 
+        let mut logistics = LogisticsNetwork::new();
+        for &(pid, _, hq) in &hq_nodes {
+            logistics.donkey_pool.insert(pid, 8);
+            logistics.rowboat_pool.insert(pid, 4);
+            let flag_node = step_toroidal(hq, HexDir::SouthEast, w, h);
+            let fid = logistics.next_flag_id;
+            logistics.next_flag_id += 1;
+            logistics.flags.insert(
+                fid,
+                crate::logistics::FlagNode::new(fid, pid, flag_node, true),
+            );
+        }
+
         let mut world = Self {
             tick: 0,
             width: w,
@@ -363,6 +451,7 @@ impl SimWorld {
             building_sites: vec![BuildingSite::None; count],
             hq_nodes,
             critters,
+            logistics,
         };
         recompute_all_sites(&mut world, None);
         world
@@ -370,16 +459,43 @@ impl SimWorld {
 
     pub fn apply_command(&mut self, cmd: SimCommand) {
         match cmd {
-            SimCommand::PlaceFlag { node, .. } => {
-                if node.x < self.width
-                    && node.y < self.height
-                    && can_host_flag(self, node, None, false)
-                {
-                    let idx = node.index(self.width);
-                    self.flags[idx] = true;
-                    self.tree_age[idx] = 0;
-                    recompute_all_sites(self, None);
+            SimCommand::PlaceFlag { player, node } => {
+                if node.x < self.width && node.y < self.height {
+                    let _ = place_flag_entity(self, player, node, false);
                 }
+            }
+            SimCommand::BuildRoadSteps {
+                player,
+                start_flag_id,
+                dirs,
+            } => {
+                let _ = build_road_steps(self, player, start_flag_id, &dirs);
+            }
+            SimCommand::BuildRoadAuto {
+                player,
+                start_flag_id,
+                target_node,
+                waterway,
+            } => {
+                let _ = build_road_auto(self, player, start_flag_id, target_node, waterway);
+            }
+            SimCommand::DemolishRoad { road_id } => {
+                let _ = demolish_road(self, road_id);
+            }
+            SimCommand::DemolishFlag { flag_id } => {
+                let _ = demolish_flag(self, flag_id);
+            }
+            SimCommand::SetTransportPriority {
+                player,
+                group,
+                delta,
+            } => {
+                self.logistics
+                    .priorities
+                    .entry(player)
+                    .or_default()
+                    .move_group(group, delta);
+                self.logistics.routing_dirty = true;
             }
             SimCommand::CycleTreeGrowthBoost { node } => {
                 if node.x < self.width && node.y < self.height {
@@ -429,12 +545,24 @@ impl SimWorld {
                 self.tree_age[scan_idx] = age + 1;
             }
         }
+        // 3. Advance physical road carriers, pack donkeys, rowboats, and flag routing
+        step_logistics_tick(self);
     }
 
     pub fn step_ticks(&mut self, count: u32) {
         for _ in 0..count {
             self.step_tick();
         }
+    }
+
+    /// Helper to inject a physical ware onto a flag for economy/benchmark/test flows.
+    pub fn spawn_ware(
+        &mut self,
+        flag_id: u32,
+        ware: WareType,
+        dest: WareDestination,
+    ) -> Option<u64> {
+        spawn_ware_at_flag(self, flag_id, ware, dest)
     }
 
     /// Compute canonical endian-invariant 64-bit hash of the complete simulation state.
@@ -483,6 +611,7 @@ impl SimWorld {
             h.write_u16(c.progress_permille);
             h.write_u8(c.species);
         }
+        self.logistics.hash_into(&mut h);
         h.finish()
     }
 }
@@ -534,17 +663,26 @@ fn classify_elevation_biome(elev: u8, x: u16, y: u16) -> BiomeKind {
 /// and returns its 64-bit state hash. Must return the exact same u64 on x86_64 and wasm32!
 pub fn run_10k_determinism_benchmark() -> u64 {
     let mut world = SimWorld::generate_standalone_island(64, 64, 0x5345_5454_4C45_5232);
+    // Connect HQ 0 flag (#1) Eastward with two chained roads and transport physical wares
+    world.apply_command(SimCommand::BuildRoadSteps {
+        player: 0,
+        start_flag_id: 1,
+        dirs: vec![HexDir::East, HexDir::East],
+    });
     for t in 0..10_000u32 {
         if t == 100 {
             world.apply_command(SimCommand::PlaceFlag {
                 player: 0,
-                node: HexNode::new(24, 32),
+                node: HexNode::new(26, 33),
             });
-        } else if t == 2_500 {
-            world.apply_command(SimCommand::PlaceFlag {
+            world.apply_command(SimCommand::BuildRoadAuto {
                 player: 0,
-                node: HexNode::new(28, 30),
+                start_flag_id: 3,
+                target_node: HexNode::new(26, 33),
+                waterway: false,
             });
+        } else if t > 120 && t < 2_000 && t.is_multiple_of(80) {
+            let _ = world.spawn_ware(1, WareType::Board, WareDestination::Flag(4));
         } else if t == 7_500 {
             world.apply_command(SimCommand::CycleTreeGrowthBoost {
                 node: HexNode::new(30, 28),
@@ -556,4 +694,4 @@ pub fn run_10k_determinism_benchmark() -> u64 {
 }
 
 /// Pinned golden 64-bit state hash for the 10,000-tick benchmark across all target architectures.
-pub const GOLDEN_10K_STATE_HASH: u64 = 0x365F_A923_BF41_2D2F;
+pub const GOLDEN_10K_STATE_HASH: u64 = 0x8A7C_8726_6872_3460;

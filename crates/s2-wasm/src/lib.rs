@@ -7,10 +7,12 @@ use s2_formats::{
     XmidiSong,
 };
 use s2_render::{
-    Camera2D, build_entity_instances, build_terrain_mesh, node_world_pos, pick_nearest_node,
+    Camera2D, build_entity_instances, build_road_mesh, build_terrain_mesh, node_world_pos,
+    pick_nearest_node,
 };
 use s2_sim::{
-    BuildingSite, GOLDEN_10K_STATE_HASH, HexNode, SIM_TICK_MS, SimCommand, SimWorld,
+    BuildingSite, GOLDEN_10K_STATE_HASH, HexDir, HexNode, RoadKind, SIM_TICK_MS, SimWorld,
+    WareDestination, WareType, build_road_auto, build_road_steps, demolish_road, place_flag_entity,
     run_10k_determinism_benchmark,
 };
 use serde::Serialize;
@@ -162,6 +164,11 @@ impl WasmGameEngine {
         Float32Array::from(self.cached_terrain.as_slice())
     }
 
+    pub fn road_vertices(&self) -> Float32Array {
+        let verts = build_road_mesh(&self.world);
+        Float32Array::from(verts.as_slice())
+    }
+
     pub fn entity_instances(&self, alpha: f32) -> Float32Array {
         let instances = build_entity_instances(&self.world, alpha, self.show_sites);
         Float32Array::from(instances.as_slice())
@@ -201,15 +208,78 @@ impl WasmGameEngine {
         Uint16Array::from([node.x, node.y, elev, site].as_slice())
     }
 
-    pub fn place_flag(&mut self, player: u8, x: u16, y: u16) {
-        self.world.apply_command(SimCommand::PlaceFlag {
+    pub fn place_flag(&mut self, player: u8, x: u16, y: u16) -> u32 {
+        place_flag_entity(&mut self.world, player, HexNode::new(x, y), false).unwrap_or(0)
+    }
+
+    pub fn flag_id_at(&self, x: u16, y: u16) -> u32 {
+        self.world
+            .logistics
+            .flag_id_at_node(HexNode::new(x, y))
+            .unwrap_or(0)
+    }
+
+    pub fn build_road_between(
+        &mut self,
+        player: u8,
+        from_flag_id: u32,
+        to_x: u16,
+        to_y: u16,
+        waterway: bool,
+    ) -> u32 {
+        build_road_auto(
+            &mut self.world,
             player,
-            node: HexNode::new(x, y),
-        });
+            from_flag_id,
+            HexNode::new(to_x, to_y),
+            waterway,
+        )
+        .unwrap_or(0)
+    }
+
+    pub fn build_road_steps_u8(&mut self, player: u8, from_flag_id: u32, dirs: &[u8]) -> u32 {
+        let parsed: Vec<HexDir> = dirs
+            .iter()
+            .map(|&d| HexDir::ALL[(d as usize) % 6])
+            .collect();
+        build_road_steps(&mut self.world, player, from_flag_id, &parsed).unwrap_or(0)
+    }
+
+    pub fn demolish_road(&mut self, road_id: u32) -> bool {
+        demolish_road(&mut self.world, road_id)
+    }
+
+    pub fn spawn_ware_between_flags(&mut self, from_flag: u32, to_flag: u32, ware_id: u8) -> bool {
+        let ware = WareType::from_u8(ware_id).unwrap_or(WareType::Board);
+        self.world
+            .spawn_ware(from_flag, ware, WareDestination::Flag(to_flag))
+            .is_some()
     }
 
     pub fn flag_count(&self) -> u32 {
-        self.world.flags.iter().filter(|&&f| f).count() as u32
+        self.world.logistics.flags.len() as u32
+    }
+
+    pub fn road_count(&self) -> u32 {
+        self.world.logistics.roads.len() as u32
+    }
+
+    pub fn donkey_road_count(&self) -> u32 {
+        self.world
+            .logistics
+            .roads
+            .values()
+            .filter(|r| r.kind == RoadKind::DonkeyRoad)
+            .count() as u32
+    }
+
+    pub fn delivered_ware_count(&self) -> u32 {
+        self.world
+            .logistics
+            .flags
+            .values()
+            .map(|f| f.delivered_count)
+            .sum()
     }
 }
 
