@@ -21,14 +21,59 @@ const TILE_W = 64;
 const TILE_H = 36;
 
 const sharedGpuTerrain = new Map(); // slot -> GpuTerrainRenderer
+let activeLocalTerrainTex = null; // { rgba, width, height, label }
 
 function getGpuTerrain(slot = 0) {
   let r = sharedGpuTerrain.get(slot);
   if (!r) {
     r = new GpuTerrainRenderer();
+    if (activeLocalTerrainTex) {
+      r.setLocalTextureAtlas(
+        activeLocalTerrainTex.rgba,
+        activeLocalTerrainTex.width,
+        activeLocalTerrainTex.height,
+        activeLocalTerrainTex.label
+      );
+    }
     sharedGpuTerrain.set(slot, r);
   }
   return r;
+}
+
+/**
+ * Bindet eine lokal dekodierte `GFX/TEXTURES/TEX*.LBM`-Textur clientseitig an den GPU-Terrain-Shader (#53).
+ */
+export function bindLocalTerrainTexture(rgba, width, height, label = "TEX.LBM") {
+  activeLocalTerrainTex = { rgba, width, height, label };
+  let bound = false;
+  for (const r of sharedGpuTerrain.values()) {
+    if (r.setLocalTextureAtlas(rgba, width, height, label)) {
+      bound = true;
+    }
+  }
+  if (sharedGpuTerrain.size === 0) {
+    const r0 = getGpuTerrain(0);
+    bound = r0.hasLocalTexture;
+  }
+  return { bound, width, height, label };
+}
+
+export function clearLocalTerrainTexture() {
+  activeLocalTerrainTex = null;
+  for (const r of sharedGpuTerrain.values()) {
+    r.clearLocalTextureAtlas();
+  }
+}
+
+export function getLocalTerrainTextureInfo() {
+  return activeLocalTerrainTex
+    ? {
+        active: true,
+        width: activeLocalTerrainTex.width,
+        height: activeLocalTerrainTex.height,
+        label: activeLocalTerrainTex.label,
+      }
+    : { active: false, width: 0, height: 0, label: null };
 }
 
 export function detectBestBackend() {

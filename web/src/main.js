@@ -10,8 +10,16 @@ import initWasm, {
   run_determinism_check,
 } from "../pkg/s2_wasm.js";
 import { ProceduralAudioEngine } from "./audio.js";
+import { drawHdBuilding, drawHdWorker } from "./hd_sprites.js";
 import { LockstepNetworkAdapter } from "./net.js";
-import { detectBestBackend, drawGameFrame, drawMinimap } from "./renderer.js";
+import {
+  bindLocalTerrainTexture,
+  clearLocalTerrainTexture,
+  detectBestBackend,
+  drawGameFrame,
+  drawMinimap,
+  getLocalTerrainTextureInfo,
+} from "./renderer.js";
 import {
   cacheImportedFiles,
   clearCachedImportedFiles,
@@ -126,6 +134,51 @@ window.__S2_APP__ = {
   getEditor: () => app.editor,
   getHud: (viewer = 0) => (app.game ? JSON.parse(app.game.hud_snapshot_json(viewer)) : null),
   getImportedCount: () => app.importedFiles.size,
+  getLocalTerrainTextureInfo: () => getLocalTerrainTextureInfo(),
+  verifyHdArchitectureAndRanks: () => {
+    const c = document.createElement("canvas");
+    c.width = 256;
+    c.height = 256;
+    const ctx = c.getContext("2d");
+    const factions = ["romans", "vikings", "nubians", "japanese"];
+    const stages = [
+      { under_construction: true, progress_pct: 10 },
+      { under_construction: true, progress_pct: 35 },
+      { under_construction: true, progress_pct: 60 },
+      { under_construction: true, progress_pct: 88 },
+      { under_construction: false, progress_pct: 100 },
+      { under_construction: false, progress_pct: 100, burning: true },
+    ];
+    for (const faction of factions) {
+      for (const st of stages) {
+        drawHdBuilding(
+          ctx,
+          { kind: { kind: "headquarters", faction, id: 1, ...st }, color_hex: "#2f6fed" },
+          128,
+          140,
+          1.0,
+          1.5
+        );
+      }
+    }
+    const ranks = ["private", "private_first_class", "sergeant", "officer", "general"];
+    for (let i = 0; i < ranks.length; i++) {
+      drawHdWorker(
+        ctx,
+        { kind: { id: i + 1, kind: ranks[i], anim_state: "walk", facing: "East" }, color_hex: "#2f6fed" },
+        40 + i * 36,
+        220,
+        1.2,
+        1.5
+      );
+    }
+    const data = ctx.getImageData(0, 0, 256, 256).data;
+    let nonZero = 0;
+    for (let i = 3; i < data.length; i += 4) {
+      if (data[i] > 0) nonZero++;
+    }
+    return { ok: nonZero > 500, renderedPixels: nonZero, factions: factions.length, stages: stages.length, ranks: ranks.length };
+  },
   startDemo: () => launchDemo(),
   startLarge256: () => launchLarge256(),
   runLockstepCheck: () => (app.net ? app.net.runSelfLoopbackCheck(WasmGame) : null),
@@ -274,6 +327,7 @@ function bindStartEvents() {
   document.getElementById("input-files").addEventListener("change", handleFileInput);
   document.getElementById("btn-clear-local").addEventListener("click", async () => {
     app.importedFiles.clear();
+    clearLocalTerrainTexture();
     try {
       await clearCachedImportedFiles();
     } catch {
@@ -465,12 +519,25 @@ function refreshImportedUi(message) {
     listEl.appendChild(row);
   }
 
-  // Lokale LBM-Vorschau & SOUND.LST Test-Button (#29 & #46)
+  // Lokale LBM-Vorschau, automatische TEX*.LBM-Terrain-Bindung & SOUND.LST Test-Button (#29, #46, #53)
+  const texLbm = allEntries.find((e) => /(?:^|\/)TEX\d+\.LBM$/i.test(e.canonicalPath));
+  if (texLbm) {
+    try {
+      const img = JSON.parse(decode_local_lbm_rgba_json(texLbm.bytes));
+      if (img.width > 0 && img.height > 0 && img.rgba && img.rgba.length >= img.width * img.height * 4) {
+        bindLocalTerrainTexture(new Uint8Array(img.rgba), img.width, img.height, texLbm.relativePath);
+      }
+    } catch {
+      // Bei ungueltiger LBM beim prozeduralen HD-Terrain bleiben
+    }
+  }
+
   const lbms = allEntries.filter((e) => /\.(LBM|BBM)$/i.test(e.canonicalPath)).slice(0, 6);
   for (const lbm of lbms) {
     const row = document.createElement("div");
     row.className = "mini-list-item";
     row.innerHTML = `<span>Bild: ${escapeHtml(lbm.relativePath)}</span>`;
+    const btnGroup = document.createElement("span");
     const btn = document.createElement("button");
     btn.className = "btn-xs";
     btn.textContent = "Vorschau";
@@ -491,7 +558,27 @@ function refreshImportedUi(message) {
         document.getElementById("import-status").textContent = `LBM-Fehler: ${e}`;
       }
     });
-    row.appendChild(btn);
+    btnGroup.appendChild(btn);
+
+    if (/\.LBM$/i.test(lbm.canonicalPath)) {
+      const bindBtn = document.createElement("button");
+      bindBtn.className = "btn-xs btn-gold";
+      bindBtn.textContent = "Als Terrain";
+      bindBtn.style.marginLeft = "4px";
+      bindBtn.addEventListener("click", () => {
+        try {
+          const img = JSON.parse(decode_local_lbm_rgba_json(lbm.bytes));
+          const res = bindLocalTerrainTexture(new Uint8Array(img.rgba), img.width, img.height, lbm.relativePath);
+          document.getElementById("import-status").textContent =
+            `Lokale Terrain-Textur '${res.label}' (${res.width}×${res.height}) clientseitig an WebGL2 gebunden (0 Bytes Netz).`;
+        } catch (e) {
+          document.getElementById("import-status").textContent = `Terrain-Bindung fehlgeschlagen: ${e}`;
+        }
+      });
+      btnGroup.appendChild(bindBtn);
+    }
+
+    row.appendChild(btnGroup);
     listEl.appendChild(row);
   }
 

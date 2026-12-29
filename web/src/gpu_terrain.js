@@ -46,6 +46,9 @@ const FRAG_SRC = `#version 300 es
 precision highp float;
 
 uniform float u_time;
+uniform sampler2D u_local_tex;
+uniform float u_has_local_tex;
+uniform float u_local_tex_blend;
 
 in vec2 v_world_pos;
 in vec2 v_uv;
@@ -113,13 +116,16 @@ vec3 baseTerrainColor(int tid, int theme, vec2 wp, float n1, float n2, float n3)
     vec3 c = theme == 2 ? vec3(0.85, 0.90, 0.94) : vec3(0.83, 0.73, 0.47);
     return mix(c * 0.90, c * 1.09, dune * 0.65 + n2 * 0.35);
   } else if (tid == 4) {
-    // Mountain: geschichtetes Felsgestein mit Rissen & Kantenlicht
+    // Mountain: geschichtetes Felsgestein mit Rissen, Kantenlicht & schneebedeckten Gipfelkanten (#53)
     float strata = 0.5 + 0.5 * sin(wp.y * 0.24 + n1 * 6.0);
     float crack = smoothstep(0.46, 0.52, abs(n2 - 0.5));
     vec3 rockDark = theme == 2 ? vec3(0.36, 0.42, 0.48) : vec3(0.38, 0.36, 0.34);
     vec3 rockLight = theme == 2 ? vec3(0.58, 0.66, 0.73) : vec3(0.58, 0.55, 0.51);
     vec3 col = mix(rockDark, rockLight, strata * 0.6 + n3 * 0.4);
     col *= mix(0.82, 1.04, crack);
+    // Schneebedeckte Gipfelkanten bei hoher Elevation
+    float snowLine = smoothstep(14.5, 18.0, v_elev + (n1 - 0.5) * 2.2);
+    col = mix(col, vec3(0.92, 0.96, 0.99), snowLine * (theme == 1 ? 0.25 : 0.78));
     return col;
   } else if (tid == 5) {
     // Mountain Meadow
@@ -153,10 +159,15 @@ vec3 baseTerrainColor(int tid, int theme, vec2 wp, float n1, float n2, float n3)
     col += vec3(0.14, 0.22, 0.25) * caustic;
     return col;
   } else {
-    // Coast / Strand mit feiner Gischtkante
-    float foam = smoothstep(0.70, 0.92, sin(wp.x * 0.09 + wp.y * 0.06 + u_time * 2.4) * 0.5 + 0.5) * n2;
+    // Coast / Strand mit doppelphasiger Uferbrandung & feuchtem Sandstreifen (#53)
+    float waveA = sin(wp.x * 0.09 + wp.y * 0.06 + u_time * 2.4) * 0.5 + 0.5;
+    float waveB = sin(wp.x * 0.05 - wp.y * 0.11 - u_time * 1.8 + n1 * 3.0) * 0.5 + 0.5;
+    float foam = smoothstep(0.66, 0.94, waveA * 0.65 + waveB * 0.35) * (0.45 + 0.55 * n2);
+    float wetBand = smoothstep(9.2, 7.6, v_elev + (n1 - 0.5) * 0.6);
     vec3 sand = theme == 2 ? vec3(0.68, 0.76, 0.82) : vec3(0.84, 0.77, 0.56);
-    return mix(sand * (0.93 + 0.12 * n3), vec3(0.95, 0.98, 1.0), foam * 0.25);
+    vec3 wetSand = sand * 0.78;
+    vec3 shore = mix(sand * (0.93 + 0.12 * n3), wetSand, wetBand * 0.55);
+    return mix(shore, vec3(0.95, 0.98, 1.0), foam * 0.42);
   }
 }
 
@@ -176,6 +187,13 @@ void main() {
   float n3 = noise2(v_world_pos * 0.31);
 
   vec3 col = baseTerrainColor(tid, theme, v_world_pos, n1, n2, n3);
+
+  // Optionale clientseitige Bindung lokal importierter GFX/TEXTURES/TEX*.LBM-Texturen (#53)
+  if (u_has_local_tex > 0.5) {
+    vec2 tileUv = fract(v_world_pos / 192.0);
+    vec3 texSample = texture(u_local_tex, tileUv).rgb;
+    col = mix(col, texSample, clamp(u_local_tex_blend, 0.0, 0.85));
+  }
 
   // Gouraud-Hangbeleuchtung (aus s2-sim Hoehennormalen), bei Wasser & Lava sanfter
   float shadeMul = (tid == 9) ? mix(1.0, v_shade, 0.25)
@@ -217,6 +235,10 @@ export class GpuTerrainRenderer {
     this.vao = null;
     this.vbo = null;
     this.uniforms = {};
+    this.localTexture = null;
+    this.hasLocalTexture = false;
+    this.localTextureBlend = 0.58;
+    this.localTextureLabel = null;
     this.available = false;
     this.initWebGL2();
   }
@@ -271,11 +293,46 @@ export class GpuTerrainRenderer {
         viewport: gl.getUniformLocation(prog, "u_viewport"),
         zoom: gl.getUniformLocation(prog, "u_zoom"),
         time: gl.getUniformLocation(prog, "u_time"),
+        localTex: gl.getUniformLocation(prog, "u_local_tex"),
+        hasLocalTex: gl.getUniformLocation(prog, "u_has_local_tex"),
+        localTexBlend: gl.getUniformLocation(prog, "u_local_tex_blend"),
       };
       this.available = true;
     } catch {
       this.available = false;
     }
+  }
+
+  /**
+   * Bindet eine lokal im Browser dekodierte `GFX/TEXTURES/TEX*.LBM`-RGBA-Textur an den WebGL2-Shader (#53).
+   */
+  setLocalTextureAtlas(rgbaBytes, width, height, label = "TEX.LBM", blend = 0.58) {
+    if (!this.available || !this.gl || !rgbaBytes || width <= 0 || height <= 0) {
+      return false;
+    }
+    const gl = this.gl;
+    if (!this.localTexture) {
+      this.localTexture = gl.createTexture();
+    }
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.localTexture);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    const pixels = rgbaBytes instanceof Uint8Array ? rgbaBytes : new Uint8Array(rgbaBytes);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    this.hasLocalTexture = true;
+    this.localTextureBlend = Math.max(0.1, Math.min(0.85, blend));
+    this.localTextureLabel = label;
+    return true;
+  }
+
+  clearLocalTextureAtlas() {
+    this.hasLocalTexture = false;
+    this.localTextureLabel = null;
   }
 
   /**
@@ -302,6 +359,16 @@ export class GpuTerrainRenderer {
     gl.uniform2f(this.uniforms.viewport, camera.viewport_w, camera.viewport_h);
     gl.uniform1f(this.uniforms.zoom, camera.zoom);
     gl.uniform1f(this.uniforms.time, timeSec);
+    if (this.hasLocalTexture && this.localTexture) {
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.localTexture);
+      gl.uniform1i(this.uniforms.localTex, 0);
+      gl.uniform1f(this.uniforms.hasLocalTex, 1.0);
+      gl.uniform1f(this.uniforms.localTexBlend, this.localTextureBlend);
+    } else {
+      gl.uniform1f(this.uniforms.hasLocalTex, 0.0);
+      gl.uniform1f(this.uniforms.localTexBlend, 0.0);
+    }
 
     gl.bindVertexArray(this.vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);

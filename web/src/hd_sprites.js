@@ -11,6 +11,7 @@ function factionStyle(faction) {
   switch (faction) {
     case "vikings":
       return {
+        faction: "vikings",
         wallFront: "#7f5c3a",
         wallSide: "#5c4026",
         wallTrim: "#3d2815",
@@ -24,6 +25,7 @@ function factionStyle(faction) {
       };
     case "nubians":
       return {
+        faction: "nubians",
         wallFront: "#dfc18d",
         wallSide: "#b8955c",
         wallTrim: "#7c5f34",
@@ -37,6 +39,7 @@ function factionStyle(faction) {
       };
     case "japanese":
       return {
+        faction: "japanese",
         wallFront: "#ebe4d2",
         wallSide: "#c9bfa8",
         wallTrim: "#3b2c20",
@@ -51,6 +54,7 @@ function factionStyle(faction) {
     case "romans":
     default:
       return {
+        faction: "romans",
         wallFront: "#e5d5b8",
         wallSide: "#bfae8e",
         wallTrim: "#63533d",
@@ -103,32 +107,145 @@ function buildingSizeTier(kind) {
   return "hut";
 }
 
-function drawIsoBox(ctx, cx, by, w, d, h, frontCol, sideCol, topCol, strokeCol) {
+function drawMullionWindow(ctx, x, y, w, h, lit = true) {
+  ctx.save();
+  // Sanfter Lichtschein um beleuchtete Sprossenfenster (#53)
+  if (lit) {
+    ctx.fillStyle = "rgba(255, 210, 110, 0.22)";
+    ctx.fillRect(x - 1.5, y - 1.5, w + 3, h + 3);
+  }
+  ctx.fillStyle = lit ? "#ffdf85" : "#2e241b";
+  ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = "#3a2514";
+  ctx.lineWidth = 1.1;
+  ctx.strokeRect(x, y, w, h);
+  // Sprossenkreuz
+  ctx.beginPath();
+  ctx.moveTo(x + w * 0.5, y);
+  ctx.lineTo(x + w * 0.5, y + h);
+  ctx.moveTo(x, y + h * 0.5);
+  ctx.lineTo(x + w, y + h * 0.5);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawIsoBox(ctx, cx, by, w, d, h, frontCol, sideCol, topCol, strokeCol, wallKind = "masonry") {
   const hw = w * 0.5;
   const hd = d * 0.5;
-  // Linke/vordere Wand
-  ctx.fillStyle = frontCol;
+
+  // Linke/vordere Wand mit Mauerwerk-/Fachwerk-Textur & Ambient Occlusion (#53)
+  ctx.save();
   ctx.beginPath();
   ctx.moveTo(cx - hw, by - hd);
   ctx.lineTo(cx, by);
   ctx.lineTo(cx, by - h);
   ctx.lineTo(cx - hw, by - hd - h);
   ctx.closePath();
+  ctx.fillStyle = frontCol;
   ctx.fill();
+  ctx.clip();
+
+  // Boden-Ambient-Occlusion + Dachueberstand-Schatten
+  const aoBot = ctx.createLinearGradient(0, by - h, 0, by);
+  aoBot.addColorStop(0, "rgba(0, 0, 0, 0.22)");
+  aoBot.addColorStop(0.22, "rgba(0, 0, 0, 0.0)");
+  aoBot.addColorStop(0.76, "rgba(0, 0, 0, 0.0)");
+  aoBot.addColorStop(1, "rgba(0, 0, 0, 0.28)");
+  ctx.fillStyle = aoBot;
+  ctx.fillRect(cx - hw, by - hd - h, hw, h + hd);
+
+  // Texturierte Mauer-/Fachwerk-Fugen
+  ctx.strokeStyle = wallKind === "timber" ? "rgba(48, 28, 12, 0.55)" : "rgba(42, 32, 22, 0.26)";
+  ctx.lineWidth = wallKind === "timber" ? 1.4 : 0.85;
+  const rows = Math.max(2, Math.floor(h / 5));
+  for (let r = 1; r < rows; r++) {
+    const ry = by - (r / rows) * h;
+    ctx.beginPath();
+    ctx.moveTo(cx - hw, ry - hd);
+    ctx.lineTo(cx, ry);
+    ctx.stroke();
+  }
+  if (wallKind === "timber") {
+    // Fachwerk-Stuetzen & Andreaskreuz
+    ctx.beginPath();
+    ctx.moveTo(cx - hw * 0.5, by - hd * 0.5);
+    ctx.lineTo(cx - hw * 0.5, by - hd * 0.5 - h);
+    ctx.moveTo(cx - hw, by - hd);
+    ctx.lineTo(cx, by - h);
+    ctx.stroke();
+  } else {
+    // Versetzte Mauerstein-Stoesse
+    for (let r = 0; r < rows; r++) {
+      const t0 = r / rows;
+      const t1 = (r + 1) / rows;
+      const shift = (r % 2) * 0.22;
+      for (let c = 0.2 + shift; c < 0.95; c += 0.34) {
+        const bx = cx - hw * (1 - c);
+        const baseOff = hd * (1 - c);
+        ctx.beginPath();
+        ctx.moveTo(bx, by - baseOff - t0 * h);
+        ctx.lineTo(bx, by - baseOff - t1 * h);
+        ctx.stroke();
+      }
+    }
+  }
+  ctx.restore();
+
   ctx.strokeStyle = strokeCol;
   ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.moveTo(cx - hw, by - hd);
+  ctx.lineTo(cx, by);
+  ctx.lineTo(cx, by - h);
+  ctx.lineTo(cx - hw, by - hd - h);
+  ctx.closePath();
   ctx.stroke();
 
-  // Rechte Schattenwand
-  ctx.fillStyle = sideCol;
+  // Rechte Schattenwand mit Textur & Ambient Occlusion
+  ctx.save();
   ctx.beginPath();
   ctx.moveTo(cx, by);
   ctx.lineTo(cx + hw, by - hd);
   ctx.lineTo(cx + hw, by - hd - h);
   ctx.lineTo(cx, by - h);
   ctx.closePath();
+  ctx.fillStyle = sideCol;
   ctx.fill();
+  ctx.clip();
+
+  const aoSide = ctx.createLinearGradient(0, by - h, 0, by);
+  aoSide.addColorStop(0, "rgba(0, 0, 0, 0.28)");
+  aoSide.addColorStop(0.24, "rgba(0, 0, 0, 0.0)");
+  aoSide.addColorStop(0.75, "rgba(0, 0, 0, 0.0)");
+  aoSide.addColorStop(1, "rgba(0, 0, 0, 0.32)");
+  ctx.fillStyle = aoSide;
+  ctx.fillRect(cx, by - hd - h, hw, h + hd);
+
+  ctx.strokeStyle = wallKind === "timber" ? "rgba(38, 22, 10, 0.55)" : "rgba(25, 19, 14, 0.28)";
+  ctx.lineWidth = wallKind === "timber" ? 1.3 : 0.8;
+  for (let r = 1; r < rows; r++) {
+    const ry = by - (r / rows) * h;
+    ctx.beginPath();
+    ctx.moveTo(cx, ry);
+    ctx.lineTo(cx + hw, ry - hd);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  ctx.strokeStyle = strokeCol;
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.moveTo(cx, by);
+  ctx.lineTo(cx + hw, by - hd);
+  ctx.lineTo(cx + hw, by - hd - h);
+  ctx.lineTo(cx, by - h);
+  ctx.closePath();
   ctx.stroke();
+
+  // Beleuchtetes Sprossenfenster auf groesseren Seitenwaenden (#53)
+  if (w >= 34 && h >= 15) {
+    drawMullionWindow(ctx, cx + hw * 0.26, by - hd * 0.35 - h * 0.62, Math.min(7, w * 0.16), Math.min(7, h * 0.34), true);
+  }
 
   if (topCol) {
     ctx.fillStyle = topCol;
@@ -152,7 +269,7 @@ function drawFactionRoof(ctx, cx, baseY, w, d, style, heightMul = 1.0) {
   ctx.lineWidth = 1.5;
 
   if (style.dome) {
-    // Nubische Kuppel + flaches Zinnen-Gesims
+    // Nubische Kuppel + flaches Zinnen-Gesims & Rippen
     ctx.fillStyle = style.roofMain;
     ctx.beginPath();
     ctx.moveTo(cx, baseY - d);
@@ -172,11 +289,22 @@ function drawFactionRoof(ctx, cx, baseY, w, d, style, heightMul = 1.0) {
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
+
+    // Feine Kuppel-Segmentlinien + goldene Spitze
+    ctx.strokeStyle = "rgba(75, 45, 16, 0.35)";
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.ellipse(cx, baseY - hd - 2, hw * 0.28, rh * 0.76, 0, Math.PI, 0);
+    ctx.stroke();
+    ctx.fillStyle = style.accent;
+    ctx.beginPath();
+    ctx.arc(cx, baseY - hd - rh * 0.8 - 2, 2.2, 0, Math.PI * 2);
+    ctx.fill();
     return;
   }
 
   if (style.pagoda) {
-    // Geschwungenes japanisches Pagodendach mit hochgezogenen Ecken
+    // Geschwungenes japanisches Pagodendach mit Ziegelrippen & hochgezogenen Ecken
     ctx.fillStyle = style.roofLight;
     ctx.beginPath();
     ctx.moveTo(cx - hw * 1.15, baseY - hd + 2);
@@ -197,17 +325,29 @@ function drawFactionRoof(ctx, cx, baseY, w, d, style, heightMul = 1.0) {
     ctx.fill();
     ctx.stroke();
 
-    // First-Verzierung
+    // Ziegelrippen-Linien
+    ctx.strokeStyle = "rgba(18, 36, 44, 0.4)";
+    ctx.lineWidth = 0.85;
+    for (let i = 1; i <= 3; i++) {
+      const f = i / 4;
+      ctx.beginPath();
+      ctx.moveTo(cx - hw * 1.05 * f, baseY - hd * f - rh * (1 - f) * 0.85);
+      ctx.lineTo(cx, baseY - hd * f - rh * (1 - f) + 3);
+      ctx.lineTo(cx + hw * 1.05 * f, baseY - hd * f - rh * (1 - f) * 0.85);
+      ctx.stroke();
+    }
+
     ctx.strokeStyle = style.accent;
     ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.moveTo(cx - 4, baseY - hd - rh);
-    ctx.lineTo(cx + 4, baseY - hd - rh);
+    ctx.moveTo(cx - 5, baseY - hd - rh);
+    ctx.lineTo(cx + 5, baseY - hd - rh);
     ctx.stroke();
     return;
   }
 
-  // Klassisches roemisches / Wikinger Satteldach mit zwei Flaechen
+  // Klassisches roemisches / Wikinger Satteldach mit Dachziegel-/Schindelreihen (#53)
+  ctx.save();
   ctx.fillStyle = style.roofLight;
   ctx.beginPath();
   ctx.moveTo(cx - hw, baseY - hd + 2);
@@ -215,8 +355,32 @@ function drawFactionRoof(ctx, cx, baseY, w, d, style, heightMul = 1.0) {
   ctx.lineTo(cx, baseY + 2);
   ctx.closePath();
   ctx.fill();
+  ctx.clip();
+
+  ctx.strokeStyle = "rgba(55, 22, 12, 0.34)";
+  ctx.lineWidth = 0.9;
+  const tileRows = 4;
+  for (let r = 1; r <= tileRows; r++) {
+    const f = r / (tileRows + 1);
+    const yL = baseY - hd - rh + (rh + 2) * f;
+    const yR = baseY - hd - rh + (rh + hd + 2) * f;
+    ctx.beginPath();
+    ctx.moveTo(cx - hw, yL);
+    ctx.lineTo(cx, yR);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  ctx.strokeStyle = style.roofDark;
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.moveTo(cx - hw, baseY - hd + 2);
+  ctx.lineTo(cx, baseY - hd - rh);
+  ctx.lineTo(cx, baseY + 2);
+  ctx.closePath();
   ctx.stroke();
 
+  ctx.save();
   ctx.fillStyle = style.roofMain;
   ctx.beginPath();
   ctx.moveTo(cx + hw, baseY - hd + 2);
@@ -224,6 +388,36 @@ function drawFactionRoof(ctx, cx, baseY, w, d, style, heightMul = 1.0) {
   ctx.lineTo(cx, baseY + 2);
   ctx.closePath();
   ctx.fill();
+  ctx.clip();
+
+  ctx.strokeStyle = "rgba(35, 16, 10, 0.38)";
+  ctx.lineWidth = 0.9;
+  for (let r = 1; r <= tileRows; r++) {
+    const f = r / (tileRows + 1);
+    const yL = baseY - hd - rh + (rh + hd + 2) * f;
+    const yR = baseY - hd - rh + (rh + 2) * f;
+    ctx.beginPath();
+    ctx.moveTo(cx, yL);
+    ctx.lineTo(cx + hw, yR);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  ctx.strokeStyle = style.roofDark;
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.moveTo(cx + hw, baseY - hd + 2);
+  ctx.lineTo(cx, baseY - hd - rh);
+  ctx.lineTo(cx, baseY + 2);
+  ctx.closePath();
+  ctx.stroke();
+
+  // Firstkante-Highlight
+  ctx.strokeStyle = "rgba(255, 240, 210, 0.38)";
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.moveTo(cx, baseY - hd - rh);
+  ctx.lineTo(cx, baseY + 1);
   ctx.stroke();
 
   // Wikinger-Giebelhoerner
@@ -548,36 +742,85 @@ function getBuildingSprite(kind, faction, ownerHex, constructionStage) {
   ctx.fill();
 
   if (constructionStage === 1) {
-    // Baustufe 1: Planierter Bauplatz, Pfloecke & Bretterstapel
+    // Baustufe 1 (0-24%): Planierter Bauplatz, Schnurgeruest, Pfloecke & Bretterstapel (#53)
     ctx.fillStyle = "#8a6d48";
     ctx.beginPath();
-    ctx.ellipse(cx, by, 24, 11, 0, 0, Math.PI * 2);
+    ctx.ellipse(cx, by, 25, 11.5, 0, 0, Math.PI * 2);
     ctx.fill();
     ctx.strokeStyle = "#4d351d";
     ctx.lineWidth = 1.5;
     ctx.stroke();
-    // Gestapelte Bretter
     ctx.fillStyle = "#e6c98e";
-    ctx.fillRect(cx - 16, by - 5, 14, 5);
-    ctx.strokeRect(cx - 16, by - 5, 14, 5);
-    // Eckpfloecke
+    ctx.fillRect(cx - 17, by - 5, 14, 5);
+    ctx.strokeRect(cx - 17, by - 5, 14, 5);
+    ctx.fillStyle = "#9da5ad";
+    ctx.fillRect(cx + 4, by - 4, 10, 5);
+    ctx.strokeRect(cx + 4, by - 4, 10, 5);
     ctx.fillStyle = "#5c3b1e";
     for (const [px, py] of [[-18, -2], [18, -2], [0, -10], [0, 7]]) {
       ctx.fillRect(cx + px - 1.5, by + py - 7, 3, 8);
     }
   } else if (constructionStage === 2) {
-    // Baustufe 2: Holzgeruest & halbfertige Mauern
-    drawIsoBox(ctx, cx, by, 40, 20, 16, "#b59d78", "#8f7958", null, "#4a3319");
+    // Baustufe 2 (25-49%): Steinsockel & aufgerichtetes Holz-Staenderwerk (#53)
+    drawIsoBox(ctx, cx, by, 42, 20, 7, "#918c84", "#6e6a64", "#aba69e", "#383531", "masonry");
     ctx.strokeStyle = "#6e4722";
     ctx.lineWidth = 2.2;
     ctx.beginPath();
-    ctx.moveTo(cx - 20, by - 10);
-    ctx.lineTo(cx - 20, by - 32);
-    ctx.lineTo(cx, by - 40);
-    ctx.lineTo(cx + 20, by - 32);
-    ctx.lineTo(cx + 20, by - 10);
-    ctx.moveTo(cx - 20, by - 26);
-    ctx.lineTo(cx + 20, by - 26);
+    ctx.moveTo(cx - 19, by - 7);
+    ctx.lineTo(cx - 19, by - 28);
+    ctx.lineTo(cx, by - 36);
+    ctx.lineTo(cx + 19, by - 28);
+    ctx.lineTo(cx + 19, by - 7);
+    ctx.moveTo(cx - 19, by - 20);
+    ctx.lineTo(cx + 19, by - 20);
+    ctx.moveTo(cx, by - 3);
+    ctx.lineTo(cx, by - 36);
+    ctx.stroke();
+  } else if (constructionStage === 3) {
+    // Baustufe 3 (50-74%): Halbfertige Fachwerk-/Steinmauern & Dachstuhl-Sparren (#53)
+    const wallKind = style.faction === "vikings" || style.faction === "japanese" ? "timber" : "masonry";
+    drawIsoBox(ctx, cx, by, 44, 21, 16, style.wallFront, style.wallSide, null, "#3a2715", wallKind);
+    ctx.strokeStyle = "#69411d";
+    ctx.lineWidth = 2;
+    for (let i = -2; i <= 2; i++) {
+      ctx.beginPath();
+      ctx.moveTo(cx + i * 8, by - 16 - Math.abs(i) * 1.8);
+      ctx.lineTo(cx, by - 37);
+      ctx.stroke();
+    }
+  } else if (constructionStage === 4) {
+    // Baustufe 4 (75-99%): Fast fertiger Bau mit Dachhaelfte & Baugeruest (#53)
+    const wallKind = style.faction === "vikings" || style.faction === "japanese" ? "timber" : "masonry";
+    drawIsoBox(ctx, cx, by, 46, 22, 19, style.wallFront, style.wallSide, null, "#2c1e10", wallKind);
+    drawFactionRoof(ctx, cx, by - 19, 46, 22, style, 0.85);
+    // Seitliches Baugeruest + Leiter
+    ctx.strokeStyle = "#7a5128";
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(cx - 25, by + 1);
+    ctx.lineTo(cx - 25, by - 26);
+    ctx.moveTo(cx - 19, by + 2);
+    ctx.lineTo(cx - 19, by - 24);
+    for (let r = 0; r < 5; r++) {
+      ctx.moveTo(cx - 25, by - 3 - r * 5);
+      ctx.lineTo(cx - 19, by - 2 - r * 5);
+    }
+    ctx.stroke();
+  } else if (constructionStage === "burning") {
+    // Brennende Ruine: verkohlte Mauerreste & Asche (#53 & #54)
+    ctx.fillStyle = "rgba(18, 14, 10, 0.72)";
+    ctx.beginPath();
+    ctx.ellipse(cx, by + 1, 26, 11.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    drawIsoBox(ctx, cx - 3, by, 38, 18, 11, "#3b3530", "#26221e", "#1c1916", "#120f0d", "masonry");
+    // Eingestuerzte Dachbalken
+    ctx.strokeStyle = "#291a0d";
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    ctx.moveTo(cx - 18, by - 8);
+    ctx.lineTo(cx + 8, by - 18);
+    ctx.moveTo(cx + 16, by - 6);
+    ctx.lineTo(cx - 6, by - 16);
     ctx.stroke();
   } else {
     // Fertiges 32-Typ × 4-Volk HD-Gebaeude
@@ -588,12 +831,63 @@ function getBuildingSprite(kind, faction, ownerHex, constructionStage) {
   return canvas;
 }
 
+export function drawHdBurningFlames(ctx, sx, sy, z, timeSec, seedId = 1) {
+  ctx.save();
+  for (let i = 0; i < 4; i++) {
+    const p = (timeSec * 1.1 + i * 0.25 + seedId * 0.13) % 1;
+    const rx = sx + Math.sin(p * 6 + i * 2) * 7 * z;
+    const ry = sy - (16 + p * 26) * z;
+    ctx.fillStyle = `rgba(48, 44, 42, ${((1 - p) * 0.55).toFixed(2)})`;
+    ctx.beginPath();
+    ctx.arc(rx, ry, (4 + p * 7) * z, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  const flicker = Math.sin(timeSec * 16 + seedId) * 2.5 * z;
+  const flames = [
+    [-9, -6, 13],
+    [0, -9, 17],
+    [9, -5, 12],
+  ];
+  for (const [fx, fy, fh] of flames) {
+    ctx.fillStyle = "rgba(232, 68, 22, 0.9)";
+    ctx.beginPath();
+    ctx.moveTo(sx + (fx - 5) * z, sy + fy * z);
+    ctx.quadraticCurveTo(sx + fx * z + flicker * 0.4, sy + (fy - fh) * z, sx + (fx + 5) * z, sy + fy * z);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = "rgba(255, 214, 72, 0.92)";
+    ctx.beginPath();
+    ctx.moveTo(sx + (fx - 2.6) * z, sy + fy * z);
+    ctx.quadraticCurveTo(sx + fx * z - flicker * 0.3, sy + (fy - fh * 0.65) * z, sx + (fx + 2.6) * z, sy + fy * z);
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
 export function drawHdBuilding(ctx, ent, sx, sy, z, timeSec) {
   const k = ent.kind;
-  const stage = k.under_construction ? (k.progress_pct < 45 ? 1 : 2) : 0;
+  const isBurning = Boolean(k.burning);
+  const stage = isBurning
+    ? "burning"
+    : k.under_construction
+      ? k.progress_pct < 25
+        ? 1
+        : k.progress_pct < 50
+          ? 2
+          : k.progress_pct < 75
+            ? 3
+            : 4
+      : 0;
   const sprite = getBuildingSprite(k.kind, k.faction, ent.color_hex, stage);
   const drawSize = 96 * z;
   ctx.drawImage(sprite, sx - drawSize * 0.5, sy - drawSize * 0.75, drawSize, drawSize);
+
+  if (isBurning) {
+    drawHdBurningFlames(ctx, sx, sy, z, timeSec, k.id || 1);
+    return;
+  }
 
   // Live-Animationen fuer fertige Gebaeude (Windmuehlenfluegel, Rauch, Fortschritt)
   if (k.under_construction) {
@@ -692,9 +986,29 @@ export function drawHdTree(ctx, stage, sx, sy, z, theme, seedKey) {
     g.ellipse(cx + 4 * s, by + 1, 13 * s, 5 * s, 0, 0, Math.PI * 2);
     g.fill();
 
-    // Stamm
+    // Stamm mit Wurzelanlauf & Rindenstruktur (#53)
     g.fillStyle = "#5c391d";
-    g.fillRect(cx - 2.6 * s, by - 14 * s, 5.2 * s, 15 * s);
+    g.beginPath();
+    g.moveTo(cx - 4.2 * s, by + 1);
+    g.lineTo(cx - 2.4 * s, by - 14 * s);
+    g.lineTo(cx + 2.4 * s, by - 14 * s);
+    g.lineTo(cx + 4.0 * s, by + 1);
+    g.closePath();
+    g.fill();
+    g.strokeStyle = "#3b2310";
+    g.lineWidth = 0.8;
+    g.beginPath();
+    g.moveTo(cx - 0.8 * s, by - 1);
+    g.lineTo(cx - 0.5 * s, by - 12 * s);
+    g.stroke();
+
+    // Kleine Natur-Deko am Stammfuss (Grasbueschel / Pilz / Bluete) (#53)
+    g.fillStyle = species === "fir" ? "#d9edf7" : "#4b8c32";
+    g.fillRect(cx - 7 * s, by - 1.5, 2.5 * s, 2.2);
+    g.fillStyle = species === "palm" ? "#d9b066" : "#e35d4b";
+    g.beginPath();
+    g.arc(cx + 5.5 * s, by - 0.5, 1.5 * s, Math.PI, 0);
+    g.fill();
 
     if (species === "pine" || species === "fir") {
       // Gestufte Nadelbaum-Krone (mit Schneekappen im Winter)
@@ -986,17 +1300,59 @@ export function drawHdWorker(ctx, ent, sx, sy, z, timeSec) {
   ctx.fill();
   ctx.stroke();
 
-  // Berufstypische Kopfbedeckung / Werkzeug-Animation
+  // Berufstypische Kopfbedeckung & 5 klar unterscheidbare Soldatenraenge (Helm/Schild/Helmbusch) (#53)
   if (isSoldier) {
-    ctx.fillStyle = "#c9d2db";
+    const rankInfo = {
+      private: { helm: "#8e969e", shield: "#7a532d", shieldRim: "#4d3217", plume: null, cape: false, size: 3.4 },
+      private_first_class: { helm: "#b2bcc6", shield: "#8f98a1", shieldRim: "#454d54", plume: null, cape: false, size: 3.8 },
+      sergeant: { helm: "#c9b078", shield: "#b5bcc4", shieldRim: "#967432", plume: "#c9b078", cape: false, size: 4.1 },
+      officer: { helm: "#e0c05a", shield: "#d4dce4", shieldRim: "#d4a12a", plume: "#d93b3b", cape: false, size: 4.4 },
+      general: { helm: "#f7cf48", shield: "#f0c94a", shieldRim: "#8a5a08", plume: "#ff3b30", cape: true, size: 4.8 },
+    }[k.kind] || { helm: "#c9d2db", shield: "#7a532d", shieldRim: "#3a2512", plume: null, cape: false, size: 3.6 };
+
+    if (rankInfo.cape) {
+      // Roter Generalsumhang
+      ctx.fillStyle = "#b82424";
+      ctx.beginPath();
+      ctx.moveTo(sx - 4 * z, sy - 12 * z - bob);
+      ctx.lineTo(sx - 6.8 * z, sy - 2 * z - bob);
+      ctx.lineTo(sx + 4 * z, sy - 3 * z - bob);
+      ctx.lineTo(sx + 4 * z, sy - 12 * z - bob);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Helm
+    ctx.fillStyle = rankInfo.helm;
+    ctx.strokeStyle = "#2b251e";
+    ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.arc(sx, sy - 17.5 * z - bob, 4.1 * z, Math.PI, 0);
+    ctx.closePath();
     ctx.fill();
-    // Rang-Helmbusch
-    if (k.kind === "general" || k.kind === "officer") {
-      ctx.fillStyle = "#f5c542";
-      ctx.fillRect(sx - 1.5 * z, sy - 23 * z - bob, 3 * z, 4 * z);
+    ctx.stroke();
+
+    // Rang-Helmbusch (Feldwebel / Offizier / General)
+    if (rankInfo.plume) {
+      ctx.fillStyle = rankInfo.plume;
+      const ph = k.kind === "general" ? 5.2 * z : k.kind === "officer" ? 4.2 * z : 2.6 * z;
+      ctx.beginPath();
+      ctx.ellipse(sx, sy - (20 + (k.kind === "general" ? 2.5 : 1.5)) * z - bob, 2.2 * z, ph * 0.65, 0, 0, Math.PI * 2);
+      ctx.fill();
+      if (k.kind === "general") {
+        ctx.fillStyle = ent.color_hex || "#2f6fed";
+        ctx.fillRect(sx - 1 * z, sy - 24.5 * z - bob, 2 * z, 2.2 * z);
+      }
     }
+
+    // Rang-Schild mit Emblem
+    ctx.fillStyle = rankInfo.shield;
+    ctx.strokeStyle = rankInfo.shieldRim;
+    ctx.lineWidth = Math.max(1, 1.3 * z);
+    ctx.beginPath();
+    ctx.ellipse(sx - 4.4 * z, sy - 8.5 * z - bob, rankInfo.size * 0.72 * z, rankInfo.size * z, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
   } else if (k.kind === "geologist" || k.kind === "miner") {
     ctx.fillStyle = "#d9a23b";
     ctx.fillRect(sx - 4 * z, sy - 20 * z - bob, 8 * z, 2.5 * z);

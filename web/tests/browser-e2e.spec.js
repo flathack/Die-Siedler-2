@@ -238,4 +238,52 @@ test.describe("Die Siedler II · 100%-Abnahme (Chromium & Firefox)", () => {
     expect(perf.triangles).toBeGreaterThan(300);
     expect(perf.renderPrepMs).toBeLessThan(120);
   });
+
+  test("Issue #53: 2x-HD-Architektur (4 Baustufen, Ruinen, 5 Raenge) & lokale TEX*.LBM-Bindung (0 Bytes Netz)", async ({ page }) => {
+    const outboundUrls = [];
+    page.on("request", (req) => outboundUrls.push(req.url()));
+
+    await page.goto("/");
+    await expect(page.locator("#wasm-status")).toContainText("Rust/WASM bereit");
+
+    // 1. Alle 4 Voelker, 4 Baustufen, brennende Ruinen & 5 Soldatenraenge pruefen
+    const hdRes = await page.evaluate(() => window.__S2_APP__.verifyHdArchitectureAndRanks());
+    expect(hdRes.ok).toBe(true);
+    expect(hdRes.factions).toBe(4);
+    expect(hdRes.stages).toBe(6);
+    expect(hdRes.ranks).toBe(5);
+
+    // 2. Synthetische TEX5.LBM (4x4 PBM) lokal hochladen und clientseitige WebGL2-Bindung pruefen
+    const bmhd = Buffer.alloc(20);
+    bmhd.writeUInt16BE(4, 0);
+    bmhd.writeUInt16BE(4, 2);
+    bmhd[8] = 8;
+    const cmap = Buffer.from([48, 120, 42, 92, 148, 64]);
+    const body = Buffer.alloc(16, 1);
+    const chunk = (tag, data) => {
+      const h = Buffer.alloc(8);
+      h.write(tag, 0, 4, "ascii");
+      h.writeUInt32BE(data.length, 4);
+      return Buffer.concat([h, data]);
+    };
+    const inner = Buffer.concat([Buffer.from("PBM ", "ascii"), chunk("BMHD", bmhd), chunk("CMAP", cmap), chunk("BODY", body)]);
+    const hdr = Buffer.alloc(8);
+    hdr.write("FORM", 0, 4, "ascii");
+    hdr.writeUInt32BE(inner.length, 4);
+    const tex5 = Buffer.concat([hdr, inner]);
+
+    await page.locator("#input-files").setInputFiles([
+      { name: "TEX5.LBM", mimeType: "application/octet-stream", buffer: tex5 },
+    ]);
+
+    const texInfo = await page.evaluate(() => window.__S2_APP__.getLocalTerrainTextureInfo());
+    expect(texInfo.active).toBe(true);
+    expect(texInfo.width).toBe(4);
+    expect(texInfo.height).toBe(4);
+
+    for (const url of outboundUrls) {
+      expect(url.toLowerCase()).not.toContain("tex5");
+      expect(url).toMatch(/^http:\/\/127\.0\.0\.1:4173/);
+    }
+  });
 });
