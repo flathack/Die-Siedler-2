@@ -3,13 +3,16 @@
 //! Deckt Issues #9 (HD-Landschaft, Zoom, Picking, WebGPU/WebGL2-Pfad), #10 (HD-Grafiksatz erste Siedlung)
 //! und #26 (vollstaendiger HD-Grafiksatz + automatische Vollstaendigkeitspruefung) ab.
 
+pub mod mesh;
+
 use s2_sim::Simulation;
 use s2_sim::economy::{BuildingState, building_spec};
-use s2_sim::logistics::{WareLocation, WorkerTask};
+use s2_sim::logistics::{FieldActionKind, WareLocation, WorkerTask};
 use s2_sim::map::WorldMap;
 use s2_sim::types::{
     BuildSiteQuality, BuildingKind, Direction, Faction, LandscapeTheme, MapObject, PlayerId,
-    Terrain, TileCoord, VisibilityState, WareKind, WorkerKind,
+    ResourceKind, RoadKind, Terrain, TileCoord, VisibilityState, WareKind, WildlifeKind,
+    WorkerKind,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -261,6 +264,21 @@ pub enum RenderEntityKind {
         facing: Direction,
         anim_state: String,
     },
+    Wildlife {
+        id: u32,
+        kind: WildlifeKind,
+        facing: Direction,
+    },
+    ResourceSign {
+        kind: Option<ResourceKind>,
+        size: u8,
+    },
+    ActiveDuel {
+        id: u32,
+        attacker_hp: i8,
+        defender_hp: i8,
+        tick_phase: u8,
+    },
     Ship {
         id: u32,
         cargo_count: usize,
@@ -269,9 +287,28 @@ pub enum RenderEntityKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderBorderStone {
+    pub world_x: f64,
+    pub world_y: f64,
+    pub owner: PlayerId,
+    pub color_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderProjectile {
+    pub id: u32,
+    pub from_x: f64,
+    pub from_y: f64,
+    pub to_x: f64,
+    pub to_y: f64,
+    pub progress_pct: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RenderRoad {
     pub id: u32,
     pub owner: PlayerId,
+    pub kind: RoadKind,
     pub is_donkey_road: bool,
     pub points: Vec<(f64, f64)>,
 }
@@ -308,6 +345,8 @@ pub struct RenderFrame {
     pub visible_tiles: Vec<RenderTile>,
     pub roads: Vec<RenderRoad>,
     pub site_markers: Vec<RenderSiteMarker>,
+    pub border_stones: Vec<RenderBorderStone>,
+    pub projectiles: Vec<RenderProjectile>,
     pub entities: Vec<RenderEntity>,
     pub visible_object_count: usize,
 }
@@ -443,6 +482,7 @@ pub fn build_render_frame(
         roads.push(RenderRoad {
             id: r.id,
             owner: r.owner,
+            kind: r.kind,
             is_donkey_road: r.is_donkey_road,
             points,
         });
@@ -571,6 +611,9 @@ pub fn build_render_frame(
             WorkerTask::CarrierOnRoad { carrying, .. } => {
                 carrying.and_then(|wid| sim.wares.get(&wid).map(|wi| wi.kind))
             }
+            WorkerTask::OutdoorFieldWork {
+                carrying_output, ..
+            } => *carrying_output,
             _ => None,
         };
         let anim_state = match &w.task {
@@ -578,9 +621,27 @@ pub fn build_render_frame(
                 carrying: Some(_), ..
             } => "carry",
             WorkerTask::CarrierOnRoad { .. } => "wait",
+            WorkerTask::OutdoorFieldWork {
+                stage: 1, action, ..
+            } => match action {
+                FieldActionKind::ChopTree => "chop",
+                FieldActionKind::PlantTree => "plant",
+                FieldActionKind::ChipStone => "mine_stone",
+                FieldActionKind::PlowAndHarvestWheat => "harvest",
+                FieldActionKind::HuntWildlife => "hunt",
+                FieldActionKind::CastFishingRod => "fish",
+            },
+            WorkerTask::OutdoorFieldWork {
+                stage: 2,
+                carrying_output: Some(_),
+                ..
+            } => "carry",
+            WorkerTask::OutdoorFieldWork { .. } => "walk",
             WorkerTask::WalkingToWorkplace { .. } | WorkerTask::ReturningHome { .. } => "walk",
-            WorkerTask::WorkingAtBuilding { .. } | WorkerTask::GeologistSurveying { .. } => "work",
-            WorkerTask::Attacking { .. } => "combat",
+            WorkerTask::WorkingAtBuilding { .. } => "work",
+            WorkerTask::GeologistSurveying { .. } => "survey",
+            WorkerTask::ScoutExploring { .. } => "walk",
+            WorkerTask::Attacking { .. } | WorkerTask::DuelingAtFlag { .. } => "combat",
             _ => "idle",
         }
         .to_string();
@@ -630,6 +691,115 @@ pub fn build_render_frame(
         });
     }
 
+    // Wildtiere (#30, #35)
+    for wl in sim.wildlife.values() {
+        if sim.visibility_for(viewer, wl.coord) != VisibilityState::Visible {
+            continue;
+        }
+        let elev = sim.map.tile(wl.coord).map_or(10, |t| t.elevation);
+        let (wx, wy) = Camera2D::tile_world_pos(wl.coord, elev);
+        entities.push(RenderEntity {
+            sort_y: wy + 3.5,
+            world_x: wx,
+            world_y: wy,
+            kind: RenderEntityKind::Wildlife {
+                id: wl.id,
+                kind: wl.kind,
+                facing: wl.facing,
+            },
+            owner: None,
+            color_hex: None,
+            label: None,
+        });
+    }
+
+    // Sichtbare Geologen-Rohstoffschilder (#38)
+    for sign in &sim.resource_signs {
+        if sim.visibility_for(viewer, sign.coord) == VisibilityState::Unexplored {
+            continue;
+        }
+        let elev = sim.map.tile(sign.coord).map_or(10, |t| t.elevation);
+        let (wx, wy) = Camera2D::tile_world_pos(sign.coord, elev);
+        entities.push(RenderEntity {
+            sort_y: wy + 2.2,
+            world_x: wx,
+            world_y: wy,
+            kind: RenderEntityKind::ResourceSign {
+                kind: sign.kind,
+                size: sign.size,
+            },
+            owner: Some(sign.owner),
+            color_hex: sim
+                .players
+                .get(&sign.owner)
+                .map(|p| p.setup.color_hex.clone()),
+            label: None,
+        });
+    }
+
+    // Sichtbare 1-gegen-1-Schwertduelle vor Fahnen (#39)
+    for duel in sim.active_duels.values() {
+        if sim.visibility_for(viewer, duel.coord) != VisibilityState::Visible {
+            continue;
+        }
+        let elev = sim.map.tile(duel.coord).map_or(10, |t| t.elevation);
+        let (wx, wy) = Camera2D::tile_world_pos(duel.coord, elev);
+        entities.push(RenderEntity {
+            sort_y: wy + 4.8,
+            world_x: wx,
+            world_y: wy,
+            kind: RenderEntityKind::ActiveDuel {
+                id: duel.id,
+                attacker_hp: duel.attacker_hp,
+                defender_hp: duel.defender_hp,
+                tick_phase: duel.tick_phase,
+            },
+            owner: None,
+            color_hex: None,
+            label: None,
+        });
+    }
+
+    // Grenzsteine entlang aeusserer Gebietskonturen (#39)
+    let mut border_stones = Vec::new();
+    for rt in &visible_tiles {
+        let Some(owner) = rt.owner else { continue };
+        let is_edge = sim
+            .map
+            .neighbors(rt.coord)
+            .into_iter()
+            .any(|(_, n)| sim.map.tile(n).is_some_and(|nt| nt.owner != Some(owner)));
+        if is_edge {
+            let color_hex = sim
+                .players
+                .get(&owner)
+                .map_or_else(|| "#ffffff".into(), |p| p.setup.color_hex.clone());
+            border_stones.push(RenderBorderStone {
+                world_x: rt.world_x,
+                world_y: rt.world_y,
+                owner,
+                color_hex,
+            });
+        }
+    }
+
+    // Fliegende Katapult-Steingeschosse (#39)
+    let mut projectiles = Vec::new();
+    for proj in sim.projectiles.values() {
+        let e1 = sim.map.tile(proj.from).map_or(10, |t| t.elevation);
+        let e2 = sim.map.tile(proj.to).map_or(10, |t| t.elevation);
+        let (fx, fy) = Camera2D::tile_world_pos(proj.from, e1);
+        let (tx, ty) = Camera2D::tile_world_pos(proj.to, e2);
+        projectiles.push(RenderProjectile {
+            id: proj.id,
+            from_x: fx,
+            from_y: fy,
+            to_x: tx,
+            to_y: ty,
+            progress_pct: proj.progress_pct,
+        });
+    }
+
     // Raeumlich korrekte Zeichenreihenfolge (Y-Sortierung fuer Verdeckung!)
     entities.sort_by(|a, b| {
         a.sort_y
@@ -637,7 +807,8 @@ pub fn build_render_frame(
             .then_with(|| a.world_x.total_cmp(&b.world_x))
     });
 
-    let visible_object_count = visible_tiles.len() + roads.len() + entities.len();
+    let visible_object_count =
+        visible_tiles.len() + roads.len() + entities.len() + border_stones.len();
 
     RenderFrame {
         tick: sim.tick,
@@ -646,6 +817,8 @@ pub fn build_render_frame(
         visible_tiles,
         roads,
         site_markers,
+        border_stones,
+        projectiles,
         entities,
         visible_object_count,
     }
@@ -777,6 +950,7 @@ pub fn builtin_hd_asset_manifest() -> Vec<AssetEntry> {
         WorkerKind::Miller,
         WorkerKind::Baker,
         WorkerKind::PigBreeder,
+        WorkerKind::DonkeyBreeder,
         WorkerKind::Butcher,
         WorkerKind::Brewer,
         WorkerKind::Miner,
@@ -955,5 +1129,21 @@ mod tests {
         let report = audit_hd_asset_pack(&manifest);
         assert!(report.complete_and_release_ready, "{report:?}");
         assert!(report.total_assets > 180);
+    }
+
+    #[test]
+    fn dual_triangle_terrain_mesh_and_wgpu_layout_are_valid() {
+        let sim = Simulation::standalone_demo();
+        let cam = Camera2D::new(1280.0, 720.0, 1.0);
+        let verts = mesh::build_dual_triangle_terrain_vertices(&sim, 0, &cam);
+        assert!(!verts.is_empty());
+        assert_eq!(verts.len() % 3, 0, "Jedes Dreieck hat exakt 3 Vertices");
+        let f32s = mesh::terrain_vertices_as_f32(&verts);
+        assert_eq!(f32s.len(), verts.len() * 9);
+        let layout = mesh::TerrainVertex::wgpu_layout();
+        assert_eq!(layout.array_stride, 36);
+        assert_eq!(layout.attributes.len(), 5);
+        assert!(mesh::WGSL_TERRAIN_SHADER.contains("@vertex"));
+        assert!(mesh::WGSL_TERRAIN_SHADER.contains("@fragment"));
     }
 }

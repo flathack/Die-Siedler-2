@@ -71,6 +71,18 @@ pub struct WareItem {
     pub wait_reason: Option<WaitReason>,
 }
 
+/// Sichtbare Aussenarbeits-Aktion eines Siedlers auf dem Gelaende (Issue #36).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldActionKind {
+    ChopTree,
+    PlantTree,
+    ChipStone,
+    PlowAndHarvestWheat,
+    HuntWildlife,
+    CastFishingRod,
+}
+
 /// Aktuelle Aufgabe eines Bewohners/Traegers/Arbeiters/Soldaten.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "task", rename_all = "snake_case")]
@@ -87,7 +99,21 @@ pub enum WorkerTask {
     WorkingAtBuilding {
         building_id: BuildingId,
     },
-    /// Traeger betreut einen festen Wegabschnitt.
+    /// Sichtbare Aussenarbeit: Siedler laeuft zum Zielfeld, arbeitet sichtbar und kehrt zurueck (#36).
+    OutdoorFieldWork {
+        building_id: BuildingId,
+        action: FieldActionKind,
+        home_coord: TileCoord,
+        target_coord: TileCoord,
+        path: Vec<TileCoord>,
+        step_index: usize,
+        step_progress: u8,
+        /// 0 = Hinweg, 1 = Arbeit vor Ort, 2 = Rueckweg mit Ertrag.
+        stage: u8,
+        action_ticks_left: u8,
+        carrying_output: Option<WareKind>,
+    },
+    /// Traeger (oder Esel / Ruderboot) betreut einen festen Wegabschnitt (#12, #37).
     CarrierOnRoad {
         road_id: RoadId,
         carrying: Option<WareId>,
@@ -97,21 +123,30 @@ pub enum WorkerTask {
         step_progress: u8,
         returning_to_center: bool,
     },
-    /// Geologe untersucht ein Gebiet rund um eine Fahne.
+    /// Geologe laeuft systematisch um die Fahne, klopft und steckt Rohstoffschilder (#38).
     GeologistSurveying {
         center_flag: FlagId,
         remaining_ticks: u32,
         target: TileCoord,
+        #[serde(default)]
+        waypoints: Vec<TileCoord>,
     },
-    /// Spaeher erkundet Umgebung rund um eine Fahne.
+    /// Spaeher patrouilliert sichtbar im unerforschten/feindlichen Grenzgebiet (#38).
     ScoutExploring {
         center_flag: FlagId,
         remaining_ticks: u32,
         target: TileCoord,
+        #[serde(default)]
+        waypoints: Vec<TileCoord>,
     },
     /// Soldat stationiert in einem Militaergebaeude.
     Garrisoned {
         building_id: BuildingId,
+    },
+    /// Soldat im sichtbaren 1v1-Duell vor einer Fahne (#39).
+    DuelingAtFlag {
+        duel_id: u32,
+        target_building: BuildingId,
     },
     /// Soldat im Anmarsch auf ein feindliches Gebaeude.
     Attacking {

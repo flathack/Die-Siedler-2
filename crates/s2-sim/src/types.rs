@@ -10,6 +10,137 @@ pub type WareId = u32;
 pub type WorkerId = u32;
 pub type ShipId = u32;
 pub type MessageId = u32;
+pub type WildlifeId = u32;
+pub type ProjectileId = u32;
+
+/// Wildtierarten auf der Karte (aus WLD-Ebene 6 oder RTX !ADD_ANIMAL, jagbar durch Jaeger).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WildlifeKind {
+    Rabbit,
+    Fox,
+    Deer,
+    Duck,
+    Sheep,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wildlife {
+    pub id: WildlifeId,
+    pub kind: WildlifeKind,
+    pub coord: TileCoord,
+    pub facing: Direction,
+    pub move_cooldown: u8,
+}
+
+/// Sichtbares Rohstoffschild, das ein Geologe in den Boden steckt (Issue #38).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceSign {
+    pub coord: TileCoord,
+    pub owner: PlayerId,
+    /// `None` = "Nichts gefunden"-Schild; `Some(kind)` = Rohstofffund.
+    pub kind: Option<ResourceKind>,
+    /// Groesse 1 = klein, 2 = mittel, 3 = gross.
+    pub size: u8,
+    pub remaining_ticks: u32,
+}
+
+/// Sichtbarer 1-gegen-1-Zweikampf vor der Fahne eines Militaergebaeudes (Issue #39).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveDuel {
+    pub id: u32,
+    pub coord: TileCoord,
+    pub target_building: BuildingId,
+    pub source_building: BuildingId,
+    pub attacker_id: WorkerId,
+    pub defender_id: Option<WorkerId>,
+    pub defender_kind: WorkerKind,
+    pub attacker_hp: i8,
+    pub defender_hp: i8,
+    pub tick_phase: u8,
+}
+
+/// Fliegendes Katapult-Steingeschoss (Issue #39).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Projectile {
+    pub id: ProjectileId,
+    pub owner: PlayerId,
+    pub from: TileCoord,
+    pub to: TileCoord,
+    pub target_building: BuildingId,
+    pub progress_pct: u8,
+}
+
+/// Strassenart: Landstrasse oder Boot-Wasserweg (Issue #37).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoadKind {
+    #[default]
+    Land,
+    Waterway,
+}
+
+/// KI-Schwierigkeitsgrad (Issue #43).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiDifficulty {
+    Easy,
+    #[default]
+    Normal,
+    Hard,
+}
+
+/// Klassische Siedler-2-Militaer-Schieberegler (Issue #41).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MilitarySettings {
+    /// 0 = schwaechste Soldaten zuerst, 10 = staerkste Soldaten zuerst.
+    pub rank_preference: u8,
+    /// Besetzung im Inland (0..=10).
+    pub inland_garrison: u8,
+    /// Besetzung in der Mitte (0..=10).
+    pub mid_garrison: u8,
+    /// Besetzung an der Grenze (0..=10).
+    pub border_garrison: u8,
+    /// Verteidiger-Bereitschaft (0..=10).
+    pub defender_strength: u8,
+    /// Angreifer-Anteil (0..=10).
+    pub attacker_ratio: u8,
+}
+
+impl Default for MilitarySettings {
+    fn default() -> Self {
+        Self {
+            rank_preference: 6,
+            inland_garrison: 2,
+            mid_garrison: 5,
+            border_garrison: 10,
+            defender_strength: 8,
+            attacker_ratio: 6,
+        }
+    }
+}
+
+/// Statistik-Messpunkt fuer Zeitverlaufskurven (Issue #42).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayerHistoryPoint {
+    pub tick: u64,
+    pub land_tiles: u32,
+    pub buildings: u32,
+    pub settlers: u32,
+    pub wares: u32,
+    pub military: u32,
+    pub gold_coins: u32,
+    pub productivity_pct: u8,
+}
+
+/// Bau-Modus einer Werft: Ruderboot (fuer Wasserwege) oder grosses Schiff (fuer Haefen).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShipyardMode {
+    Rowboat,
+    #[default]
+    SailingShip,
+}
 
 /// Koordinate auf dem versetzten Sechseck-Raster (identisch zum Siedler-2-Gitter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -223,6 +354,7 @@ pub enum BuildingKind {
     Mill,
     Bakery,
     PigFarm,
+    DonkeyBreeder,
     Slaughterhouse,
     Brewery,
     // Bergbau & Metall
@@ -246,7 +378,7 @@ pub enum BuildingKind {
 }
 
 impl BuildingKind {
-    pub const ALL: [BuildingKind; 31] = [
+    pub const ALL: [BuildingKind; 32] = [
         BuildingKind::Headquarters,
         BuildingKind::Storehouse,
         BuildingKind::Harbor,
@@ -261,6 +393,7 @@ impl BuildingKind {
         BuildingKind::Mill,
         BuildingKind::Bakery,
         BuildingKind::PigFarm,
+        BuildingKind::DonkeyBreeder,
         BuildingKind::Slaughterhouse,
         BuildingKind::Brewery,
         BuildingKind::CoalMine,
@@ -457,6 +590,7 @@ pub enum WorkerKind {
     Miller,
     Baker,
     PigBreeder,
+    DonkeyBreeder,
     Butcher,
     Brewer,
     Miner,
@@ -689,6 +823,19 @@ pub enum PlayerCommand {
     SetCoinsEnabled {
         building_id: BuildingId,
         enabled: bool,
+    },
+    SetMilitarySettings {
+        settings: MilitarySettings,
+    },
+    SetShipyardMode {
+        building_id: BuildingId,
+        mode: ShipyardMode,
+    },
+    PrepareHarborExpedition {
+        harbor_id: BuildingId,
+    },
+    FoundExpeditionColony {
+        ship_id: ShipId,
     },
 }
 

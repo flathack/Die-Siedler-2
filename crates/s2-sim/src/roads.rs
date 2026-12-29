@@ -5,7 +5,9 @@
 
 use crate::map::WorldMap;
 use crate::rng::StateHasher;
-use crate::types::{BuildRejectionReason, Direction, FlagId, PlayerId, RoadId, TileCoord, WareId};
+use crate::types::{
+    BuildRejectionReason, Direction, FlagId, PlayerId, RoadId, RoadKind, TileCoord, WareId,
+};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
@@ -34,8 +36,14 @@ pub struct RoadSegment {
     pub flag_b: FlagId,
     /// Komplette Knotenfolge von `flag_a.coord` bis `flag_b.coord` (inklusive Endpunkte).
     pub path: Vec<TileCoord>,
-    /// Zugewiesener Traeger fuer diesen Abschnitt.
+    /// Landstrasse oder Boot-Wasserweg (#37).
+    #[serde(default)]
+    pub kind: RoadKind,
+    /// Zugewiesener Traeger (oder Ruderboot-Fuehrer) fuer diesen Abschnitt.
     pub carrier: Option<u32>,
+    /// Zweiter paralleler Traeger (echter Esel auf ausgebauter Eselstrasse, #37!).
+    #[serde(default)]
+    pub donkey_carrier: Option<u32>,
     /// Ob der Weg als Eselstrasse ausgebaut ist.
     pub is_donkey_road: bool,
     /// Nutzungszaehler fuer Ausbau/Statistik.
@@ -489,13 +497,28 @@ impl RoadNetwork {
             fb.roads[last_dir as usize] = Some(road_id);
         }
 
+        let is_waterway = path
+            .iter()
+            .skip(1)
+            .take(path.len().saturating_sub(2))
+            .any(|&c| {
+                map.tile(c)
+                    .is_some_and(|t| t.waterway_passable && t.terrain.is_water())
+            });
+
         let seg = RoadSegment {
             id: road_id,
             owner,
             flag_a,
             flag_b,
             path: path.clone(),
+            kind: if is_waterway {
+                RoadKind::Waterway
+            } else {
+                RoadKind::Land
+            },
             carrier: None,
+            donkey_carrier: None,
             is_donkey_road: false,
             traffic_count: 0,
         };
@@ -619,12 +642,16 @@ impl RoadNetwork {
                     let road = self.roads.get(&rid)?;
                     let v = road.other_flag(u)?;
                     let mut weight = road.length().max(1) * 10;
+                    // Eselstrassen erhalten einen Routing-Bonus (-30%), sodass Hauptrouten bevorzugt werden (#31)
+                    if road.is_donkey_road {
+                        weight = (weight * 7) / 10;
+                    }
                     if avoid_full_flags && v != goal {
                         let v_wares = self.flags.get(&v).map_or(0, |f| f.wares.len());
                         if v_wares >= MAX_WARES_PER_FLAG {
-                            weight += 500;
+                            weight += 600;
                         } else {
-                            weight += (v_wares as u32) * 4;
+                            weight += (v_wares as u32) * 6;
                         }
                     }
                     Some((rid, v, weight))

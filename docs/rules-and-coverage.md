@@ -28,7 +28,7 @@ Dieses Dokument trennt nachvollziehbar zwischen **belegten** Fakten aus der loka
 |---|---|---|---|
 | Lokales Inventar & Gold-1.51-Referenzpruefung | #2 | getestet | `s2-inventory` + Unit-Tests + lokaler Referenzlauf |
 | Regelkatalog & Abdeckungsmatrix | #3 | getestet | `issue03_rules_and_determinism.rs` |
-| Deterministische Simulation (Nativ == WASM, 10.000 Ticks) | #4 | getestet | `cargo test -p s2-wasm` & Playwright Chromium/Firefox (`087749732edefd91`) |
+| Deterministische Simulation (Nativ == WASM, 10.000 Ticks + 50.000-Tick-Replay) | #4, #31 | getestet | `cargo test -p s2-wasm`, `replay_50000_ticks_is_bit_identical` & Playwright (`243e0b9045d10abc`) |
 | Lokaler Browser-Import ohne Netzwerkuebertragung | #5 | getestet | Playwright Netzwerk-Interception-Test |
 | WLD-Kartenparser (alle 49 lokalen Karten) | #6 | getestet | `s2-formats` (49/49 erfolgreich, inkl. 2-Byte-Quirk-Hinweis) |
 | Archive/Paletten/Texte/Animationen (IDX/DAT, LST, BOB, LBM, BBM, GER, RTX) | #7 | getestet | `s2-formats` + Unit-Tests |

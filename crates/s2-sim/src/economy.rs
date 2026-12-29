@@ -269,6 +269,23 @@ pub const fn building_spec(kind: BuildingKind) -> BuildingSpec {
             max_soldiers: 0,
             required_resource: None,
         },
+        BuildingKind::DonkeyBreeder => BuildingSpec {
+            kind,
+            name_de: "Eselzucht",
+            size: BuildingSize::Castle,
+            cost_planks: 3,
+            cost_stones: 3,
+            build_work_ticks: 80,
+            worker: Some(WorkerKind::DonkeyBreeder),
+            inputs: &[WareKind::Grain, WareKind::Water],
+            accepts_any_food: false,
+            output: None, // Zuechtet direkt WorkerKind::Donkey ins Lager!
+            work_ticks: 70,
+            territory_radius: 0,
+            vision_radius: 4,
+            max_soldiers: 0,
+            required_resource: None,
+        },
         BuildingKind::Slaughterhouse => BuildingSpec {
             kind,
             name_de: "Metzgerei",
@@ -768,16 +785,20 @@ impl Default for EconomySettings {
         tool_priority.insert(WareKind::Axe, 6);
 
         let mut distribution_weights = BTreeMap::new();
-        for b in [
-            BuildingKind::CoalMine,
-            BuildingKind::IronMine,
-            BuildingKind::GoldMine,
-            BuildingKind::GraniteMine,
-        ] {
-            for food in [WareKind::Bread, WareKind::Fish, WareKind::Meat] {
-                distribution_weights.insert((food, b), 5);
-            }
-        }
+        // Originale Siedler-2-Nahrungspraeferenzen je Bergwerk (#38):
+        // Kohle -> Brot, Eisen -> Fleisch, Gold -> Fisch, Granit -> ausgewogen
+        distribution_weights.insert((WareKind::Bread, BuildingKind::CoalMine), 8);
+        distribution_weights.insert((WareKind::Fish, BuildingKind::CoalMine), 4);
+        distribution_weights.insert((WareKind::Meat, BuildingKind::CoalMine), 4);
+        distribution_weights.insert((WareKind::Meat, BuildingKind::IronMine), 8);
+        distribution_weights.insert((WareKind::Bread, BuildingKind::IronMine), 4);
+        distribution_weights.insert((WareKind::Fish, BuildingKind::IronMine), 4);
+        distribution_weights.insert((WareKind::Fish, BuildingKind::GoldMine), 8);
+        distribution_weights.insert((WareKind::Bread, BuildingKind::GoldMine), 4);
+        distribution_weights.insert((WareKind::Meat, BuildingKind::GoldMine), 4);
+        distribution_weights.insert((WareKind::Bread, BuildingKind::GraniteMine), 5);
+        distribution_weights.insert((WareKind::Fish, BuildingKind::GraniteMine), 5);
+        distribution_weights.insert((WareKind::Meat, BuildingKind::GraniteMine), 5);
         distribution_weights.insert((WareKind::Coal, BuildingKind::IronSmelter), 6);
         distribution_weights.insert((WareKind::Coal, BuildingKind::Armory), 6);
         distribution_weights.insert((WareKind::Coal, BuildingKind::Mint), 5);

@@ -1,7 +1,8 @@
 //! Freies Spiel, Szenarioregeln, Missionsziele und Kampagnenfortschritt (Issues #22 & #23).
 
 use crate::types::{
-    BuildingKind, DiplomaticRelation, Faction, PlayerId, TileCoord, VictoryCondition, WareKind,
+    AiDifficulty, BuildingKind, DiplomaticRelation, Faction, PlayerId, TileCoord, VictoryCondition,
+    WareKind,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,6 +30,8 @@ pub struct PlayerSetup {
     pub faction: Faction,
     pub team: u8,
     pub is_ai: bool,
+    #[serde(default)]
+    pub ai_difficulty: AiDifficulty,
     pub color_hex: String,
 }
 
@@ -54,6 +57,7 @@ impl FreePlayConfig {
                 faction: Faction::Romans,
                 team: 1,
                 is_ai: false,
+                ai_difficulty: AiDifficulty::Normal,
                 color_hex: "#2f6fed".into(),
             }],
             stock_preset: StartStockPreset::VerticalSliceDemo,
@@ -77,6 +81,7 @@ impl FreePlayConfig {
                     faction: Faction::Romans,
                     team: 1,
                     is_ai: false,
+                    ai_difficulty: AiDifficulty::Normal,
                     color_hex: "#2f6fed".into(),
                 },
                 PlayerSetup {
@@ -85,6 +90,7 @@ impl FreePlayConfig {
                     faction: Faction::Vikings,
                     team: 2,
                     is_ai: true,
+                    ai_difficulty: AiDifficulty::Normal,
                     color_hex: "#d94141".into(),
                 },
             ],
@@ -106,6 +112,7 @@ impl FreePlayConfig {
                     faction: Faction::Romans,
                     team: 1,
                     is_ai: false,
+                    ai_difficulty: AiDifficulty::Normal,
                     color_hex: "#2f6fed".into(),
                 },
                 PlayerSetup {
@@ -114,6 +121,7 @@ impl FreePlayConfig {
                     faction: Faction::Japanese,
                     team: 2,
                     is_ai: false,
+                    ai_difficulty: AiDifficulty::Normal,
                     color_hex: "#e39b1c".into(),
                 },
             ],

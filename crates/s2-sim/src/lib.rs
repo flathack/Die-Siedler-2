@@ -16,15 +16,18 @@ pub mod logistics;
 pub mod map;
 pub mod maritime;
 pub mod military;
+pub mod replay;
 pub mod rng;
 pub mod roads;
 pub mod save;
 pub mod scenario;
 pub mod types;
 
-use ai::{AiTelemetry, plan_ai_commands};
+use ai::{AiTelemetry, ai_tick_interval, plan_ai_commands};
 use economy::{Building, BuildingState, EconomySettings, WarehouseState, building_spec};
-use logistics::{WareBalance, WareDestination, WareItem, WareLocation, Worker, WorkerTask};
+use logistics::{
+    FieldActionKind, WareBalance, WareDestination, WareItem, WareLocation, Worker, WorkerTask,
+};
 use map::WorldMap;
 use maritime::{Ship, ShipState, find_adjacent_water, find_sea_path};
 use military::{FogOfWar, apply_alliance_betrayal, recompute_territory, resolve_duel};
@@ -37,10 +40,12 @@ use scenario::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use types::{
-    BuildRejectionReason, BuildingId, BuildingKind, DiplomaticRelation, Direction, FlagId,
-    GameMessage, MessageCategory, MessageId, PlayerCommand, PlayerId, ResourceKind, RoadId,
-    ScheduledCommand, ShipId, StoragePolicy, TileCoord, VictoryCondition, VisibilityState,
-    WaitReason, WareId, WareKind, WorkerId, WorkerKind,
+    ActiveDuel, BuildRejectionReason, BuildingId, BuildingKind, DiplomaticRelation, Direction,
+    FlagId, GameMessage, MessageCategory, MessageId, MilitarySettings, PlayerCommand,
+    PlayerHistoryPoint, PlayerId, Projectile, ProjectileId, ResourceKind, ResourceSign, RoadId,
+    ScheduledCommand, ShipId, ShipyardMode, StoragePolicy, TileCoord, VictoryCondition,
+    VisibilityState, WaitReason, WareId, WareKind, Wildlife, WildlifeId, WildlifeKind, WorkerId,
+    WorkerKind,
 };
 
 /// Fester Simulationszeitschritt in Millisekunden (20 Ticks pro Sekunde).
@@ -119,10 +124,14 @@ pub struct CombatStats {
 pub struct PlayerState {
     pub setup: PlayerSetup,
     pub economy: EconomySettings,
+    #[serde(default)]
+    pub military_settings: MilitarySettings,
     pub fog: FogOfWar,
     pub produced_totals: BTreeMap<WareKind, u32>,
     pub consumed_totals: BTreeMap<WareKind, u32>,
     pub ai_telemetry: AiTelemetry,
+    #[serde(default)]
+    pub history: Vec<PlayerHistoryPoint>,
     pub defeated: bool,
 }
 
@@ -150,6 +159,16 @@ pub struct Simulation {
     pub wares: BTreeMap<WareId, WareItem>,
     pub workers: BTreeMap<WorkerId, Worker>,
     pub ships: BTreeMap<ShipId, Ship>,
+    #[serde(default)]
+    pub wildlife: BTreeMap<WildlifeId, Wildlife>,
+    #[serde(default)]
+    pub resource_signs: Vec<ResourceSign>,
+    #[serde(default)]
+    pub active_duels: BTreeMap<u32, ActiveDuel>,
+    #[serde(default)]
+    pub projectiles: BTreeMap<ProjectileId, Projectile>,
+    #[serde(default)]
+    pub shipyard_modes: BTreeMap<BuildingId, ShipyardMode>,
     pub messages: Vec<GameMessage>,
     pub rejections: Vec<CommandRejection>,
     pub pending_commands: Vec<ScheduledCommand>,
@@ -160,11 +179,21 @@ pub struct Simulation {
     pub next_ware_id: WareId,
     pub next_worker_id: WorkerId,
     pub next_ship_id: ShipId,
+    #[serde(default = "default_one_u32")]
+    pub next_wildlife_id: WildlifeId,
+    #[serde(default = "default_one_u32")]
+    pub next_duel_id: u32,
+    #[serde(default = "default_one_u32")]
+    pub next_projectile_id: ProjectileId,
     pub next_message_id: MessageId,
     pub next_command_seq: u32,
     pub initial_ware_count: u64,
     pub total_produced_wares: u64,
     pub total_consumed_wares: u64,
+}
+
+fn default_one_u32() -> u32 {
+    1
 }
 
 impl Simulation {
@@ -191,10 +220,12 @@ impl Simulation {
                 PlayerState {
                     setup: p.clone(),
                     economy: EconomySettings::default(),
+                    military_settings: MilitarySettings::default(),
                     fog: FogOfWar::new(map.width, map.height, config.fog_of_war),
                     produced_totals: BTreeMap::new(),
                     consumed_totals: BTreeMap::new(),
                     ai_telemetry: AiTelemetry::default(),
+                    history: Vec::new(),
                     defeated: false,
                 },
             );
@@ -212,6 +243,11 @@ impl Simulation {
             wares: BTreeMap::new(),
             workers: BTreeMap::new(),
             ships: BTreeMap::new(),
+            wildlife: BTreeMap::new(),
+            resource_signs: Vec::new(),
+            active_duels: BTreeMap::new(),
+            projectiles: BTreeMap::new(),
+            shipyard_modes: BTreeMap::new(),
             messages: Vec::new(),
             rejections: Vec::new(),
             pending_commands: Vec::new(),
@@ -228,6 +264,9 @@ impl Simulation {
             next_ware_id: 1,
             next_worker_id: 1,
             next_ship_id: 1,
+            next_wildlife_id: 1,
+            next_duel_id: 1,
+            next_projectile_id: 1,
             next_message_id: 1,
             next_command_seq: 1,
             initial_ware_count: 0,
@@ -262,7 +301,9 @@ impl Simulation {
 
         recompute_territory(&mut sim.map, &sim.buildings);
         sim.map.recompute_all_build_sites();
+        sim.spawn_initial_wildlife();
         sim.recompute_all_fog();
+        sim.record_history_sample();
         Ok(sim)
     }
 
@@ -375,12 +416,18 @@ impl Simulation {
             self.execute_command(sc.player, sc.command);
         }
 
-        // 2. Computergegner planen (alle 20 Ticks, deterministisch nach PlayerId)
-        if self.tick > 0 && self.tick.is_multiple_of(20) {
+        // 2. Computergegner planen (Intervall je Schwierigkeitsgrad, deterministisch nach PlayerId)
+        if self.tick > 0 {
             let ai_players: Vec<PlayerId> = self
                 .players
                 .iter()
-                .filter(|(_, ps)| ps.setup.is_ai && !ps.defeated)
+                .filter(|(_, ps)| {
+                    ps.setup.is_ai
+                        && !ps.defeated
+                        && self
+                            .tick
+                            .is_multiple_of(ai_tick_interval(ps.setup.ai_difficulty))
+                })
                 .map(|(&pid, _)| pid)
                 .collect();
             for pid in ai_players {
@@ -397,6 +444,9 @@ impl Simulation {
                             PlayerCommand::BuildRoad { .. } => ps.ai_telemetry.roads_repaired += 1,
                             PlayerCommand::DemolishBuilding { .. } => {
                                 ps.ai_telemetry.mines_replaced += 1
+                            }
+                            PlayerCommand::DispatchGeologist { .. } => {
+                                ps.ai_telemetry.geologists_dispatched += 1
                             }
                             PlayerCommand::AttackBuilding { .. } => {
                                 ps.ai_telemetry.attacks_launched += 1
@@ -425,18 +475,25 @@ impl Simulation {
             }
         }
 
-        // 4. Lager-Rekrutierung, Auslagerung, Baustellen, Betriebe, Traeger, Waren, Schiffe
+        // 4. Lager-Rekrutierung, Auslagerung, Baustellen, Betriebe, Traeger, Waren, Schiffe, Duelle, Katapulte, Tiere
         self.tick_warehouses();
         self.tick_constructions();
         self.tick_active_buildings();
         self.tick_assign_road_carriers();
         self.tick_ware_routing();
         self.tick_workers();
+        self.tick_active_duels();
+        self.tick_projectiles();
         self.tick_ships();
+        self.tick_wildlife();
+        self.tick_resource_signs();
 
-        // 5. Sicht aktualisieren und Szenario/Sieg pruefen
+        // 5. Sicht & Statistik aktualisieren und Szenario/Sieg pruefen
         if self.tick.is_multiple_of(5) {
             self.recompute_all_fog();
+        }
+        if self.tick > 0 && self.tick.is_multiple_of(60) {
+            self.record_history_sample();
         }
         self.evaluate_scenario_and_victory();
 
@@ -769,6 +826,49 @@ impl Simulation {
                     && let BuildingState::Active { coins_enabled, .. } = &mut b.state
                 {
                     *coins_enabled = enabled;
+                }
+            }
+            PlayerCommand::SetMilitarySettings { settings } => {
+                if let Some(ps) = self.players.get_mut(&player) {
+                    ps.military_settings = settings;
+                }
+            }
+            PlayerCommand::SetShipyardMode { building_id, mode } => {
+                if self
+                    .buildings
+                    .get(&building_id)
+                    .is_some_and(|b| b.owner == player && b.kind == BuildingKind::Shipyard)
+                {
+                    self.shipyard_modes.insert(building_id, mode);
+                }
+            }
+            PlayerCommand::PrepareHarborExpedition { harbor_id } => {
+                // Sucht den naechsten noch unbesetzten Hafenplatz ueber See und entsendet Expedition
+                let candidate = (0..self.map.height)
+                    .flat_map(|y| (0..self.map.width).map(move |x| TileCoord::new(x, y)))
+                    .find(|&c| {
+                        self.map.tile(c).is_some_and(|t| {
+                            t.harbor_spot
+                                && t.building_id.is_none()
+                                && self.buildings.get(&harbor_id).is_none_or(|h| h.coord != c)
+                        })
+                    });
+                if let Some(spot) = candidate {
+                    self.launch_expedition(player, harbor_id, spot);
+                } else {
+                    self.reject(player, "Kein freier Ziel-Hafenplatz verfuegbar", None);
+                }
+            }
+            PlayerCommand::FoundExpeditionColony { ship_id } => {
+                if let Some(ship) = self.ships.get(&ship_id).cloned()
+                    && ship.owner == player
+                    && let ShipState::Expedition {
+                        target_harbor_spot, ..
+                    } = ship.state
+                    && let Some(new_hid) = self.found_expedition_harbor(player, target_harbor_spot)
+                    && let Some(sm) = self.ships.get_mut(&ship_id)
+                {
+                    sm.state = ShipState::IdleAtHarbor { harbor_id: new_hid };
                 }
             }
         }
@@ -1690,7 +1790,26 @@ impl Simulation {
                 continue;
             }
 
-            // 6. Arbeitsfortschritt erhoehen & Produktion ausloesen
+            // 6. Sichtbare Aussenarbeit fuer Freiland-Betriebe starten (#36) oder Fortschritt erhoehen
+            if matches!(
+                b_snap.kind,
+                BuildingKind::Woodcutter
+                    | BuildingKind::Forester
+                    | BuildingKind::Quarry
+                    | BuildingKind::Farm
+                    | BuildingKind::Hunter
+                    | BuildingKind::Fisher
+            ) && let Some(wid) = *worker_assigned
+                && self.try_start_outdoor_field_work(bid, wid)
+            {
+                if let Some(b) = self.buildings.get_mut(&bid)
+                    && let BuildingState::Active { wait_reason, .. } = &mut b.state
+                {
+                    *wait_reason = None;
+                }
+                continue;
+            }
+
             let mut finished_cycle = false;
             if let Some(b) = self.buildings.get_mut(&bid)
                 && let BuildingState::Active {
@@ -1970,7 +2089,58 @@ impl Simulation {
                     r.amount = r.amount.saturating_sub(1);
                 }
             }
+            BuildingKind::DonkeyBreeder => {
+                // Zuechtet einen echten Esel ins naechste erreichbare Lager (#37)!
+                if let Some(wh_id) = self.find_accepting_warehouse(b_snap.owner, None, None)
+                    && let Some(wh) = self
+                        .buildings
+                        .get_mut(&wh_id)
+                        .and_then(|b| b.warehouse.as_mut())
+                {
+                    wh.add_worker(WorkerKind::Donkey, 1);
+                }
+                return;
+            }
+            BuildingKind::Catapult => {
+                // Feuert ein sichtbares Steingeschoss auf ein feindliches Militaergebaeude in Reichweite (#39)!
+                let target_opt = self
+                    .buildings
+                    .values()
+                    .find(|b| {
+                        b.owner != b_snap.owner
+                            && b.kind.is_military()
+                            && self.relation(b_snap.owner, b.owner) == DiplomaticRelation::Enemy
+                            && WorldMap::distance(b_snap.coord, b.coord) <= 14
+                            && self.is_tile_visible_for(b_snap.owner, b.coord)
+                    })
+                    .map(|b| (b.id, b.coord));
+                if let Some((target_bid, target_coord)) = target_opt {
+                    let pid = self.next_projectile_id;
+                    self.next_projectile_id += 1;
+                    self.projectiles.insert(
+                        pid,
+                        Projectile {
+                            id: pid,
+                            owner: b_snap.owner,
+                            from: b_snap.coord,
+                            to: target_coord,
+                            target_building: target_bid,
+                            progress_pct: 0,
+                        },
+                    );
+                }
+                return;
+            }
             BuildingKind::Shipyard => {
+                let mode = self
+                    .shipyard_modes
+                    .get(&bid)
+                    .copied()
+                    .unwrap_or(ShipyardMode::SailingShip);
+                if mode == ShipyardMode::Rowboat {
+                    self.spawn_produced_ware_at_flag(b_snap.owner, b_snap.flag_id, WareKind::Boat);
+                    return;
+                }
                 // Baut ein einsatzbereites Schiff im angrenzenden Wasser!
                 if let Some(water) = find_adjacent_water(&self.map, b_snap.coord) {
                     let home_harbor = self
@@ -2266,6 +2436,37 @@ impl Simulation {
                 }
                 if let Some(r) = self.roads.roads.get_mut(&rid) {
                     r.carrier = Some(wid);
+                }
+            }
+        }
+        // Zweiter paralleler Traeger: echter Esel auf ausgebauter Eselstrasse (#37)!
+        let donkey_roads: Vec<(RoadId, PlayerId, FlagId, FlagId)> = self
+            .roads
+            .roads
+            .values()
+            .filter(|r| r.is_donkey_road && r.donkey_carrier.is_none())
+            .map(|r| (r.id, r.owner, r.flag_a, r.flag_b))
+            .collect();
+        for (rid, owner, flag_a, flag_b) in donkey_roads {
+            if let Ok((_wh_id, wid)) =
+                self.try_recruit_worker_from_warehouse(owner, flag_a, WorkerKind::Donkey)
+            {
+                let mid_idx = self.roads.roads[&rid].path.len() / 2;
+                let mid_coord = self.roads.roads[&rid].path[mid_idx];
+                if let Some(w) = self.workers.get_mut(&wid) {
+                    w.coord = mid_coord;
+                    w.task = WorkerTask::CarrierOnRoad {
+                        road_id: rid,
+                        carrying: None,
+                        from_flag: flag_a,
+                        to_flag: flag_b,
+                        path_index: mid_idx,
+                        step_progress: 0,
+                        returning_to_center: false,
+                    };
+                }
+                if let Some(r) = self.roads.roads.get_mut(&rid) {
+                    r.donkey_carrier = Some(wid);
                 }
             }
         }
@@ -2678,60 +2879,190 @@ impl Simulation {
                         }
                     }
                 }
+                WorkerTask::OutdoorFieldWork {
+                    building_id,
+                    action,
+                    home_coord,
+                    target_coord,
+                    path,
+                    mut step_index,
+                    mut step_progress,
+                    mut stage,
+                    mut action_ticks_left,
+                    mut carrying_output,
+                } => {
+                    if !self.buildings.contains_key(&building_id) {
+                        self.release_worker_to_warehouse(wid, w.owner);
+                        continue;
+                    }
+                    if stage == 0 {
+                        // Hinweg zum Arbeitsziel
+                        step_progress += 1;
+                        if step_progress >= 2 {
+                            step_progress = 0;
+                            step_index += 1;
+                        }
+                        if step_index >= path.len() {
+                            stage = 1;
+                            if let Some(wm) = self.workers.get_mut(&wid) {
+                                wm.coord = target_coord;
+                            }
+                        } else if let Some(wm) = self.workers.get_mut(&wid) {
+                            wm.coord = path[step_index];
+                        }
+                    } else if stage == 1 {
+                        // Sichtbare Arbeit vor Ort (Holzhacken, Pflanzen, Steine klopfen, Ernten, Jagen, Angeln)
+                        action_ticks_left = action_ticks_left.saturating_sub(1);
+                        if action_ticks_left == 0 {
+                            carrying_output =
+                                self.apply_outdoor_field_action(building_id, action, target_coord);
+                            stage = 2;
+                            step_index = path.len().saturating_sub(1);
+                            step_progress = 0;
+                        }
+                    } else {
+                        // Rueckweg zum Gebaeude (mit Ertrag auf der Schulter!)
+                        step_progress += 1;
+                        if step_progress >= 2 {
+                            step_progress = 0;
+                            if step_index == 0 {
+                                // Angekommen: Ware an Gebaeudefahne ablegen und wieder bereit fuer naechste Tour!
+                                if let Some(ware) = carrying_output
+                                    && let Some(b) = self.buildings.get(&building_id).cloned()
+                                {
+                                    self.spawn_produced_ware_at_flag(b.owner, b.flag_id, ware);
+                                }
+                                if let Some(wm) = self.workers.get_mut(&wid) {
+                                    wm.coord = home_coord;
+                                    wm.task = WorkerTask::WorkingAtBuilding { building_id };
+                                }
+                                continue;
+                            } else {
+                                step_index -= 1;
+                            }
+                        }
+                        if let Some(wm) = self.workers.get_mut(&wid) {
+                            wm.coord = path[step_index];
+                        }
+                    }
+                    if let Some(wm) = self.workers.get_mut(&wid) {
+                        wm.task = WorkerTask::OutdoorFieldWork {
+                            building_id,
+                            action,
+                            home_coord,
+                            target_coord,
+                            path,
+                            step_index,
+                            step_progress,
+                            stage,
+                            action_ticks_left,
+                            carrying_output,
+                        };
+                    }
+                }
                 WorkerTask::GeologistSurveying {
                     center_flag,
                     mut remaining_ticks,
-                    target,
+                    mut target,
+                    mut waypoints,
                 } => {
                     remaining_ticks = remaining_ticks.saturating_sub(1);
                     if remaining_ticks == 0 {
-                        // Alle Rohstoffe im Radius 4 um Ziel aufdecken!
-                        let mut found_kinds = BTreeSet::new();
-                        for c in self.map.tiles_in_radius(target, 4) {
+                        // Rohstoff am aktuellen Feld untersuchen & sichtbares Schild in den Boden stecken (#38)!
+                        let mut found_kind = None;
+                        let mut found_size = 1u8;
+                        for c in self.map.tiles_in_radius(target, 2) {
                             if let Some(r) = self.map.tile_mut(c).and_then(|t| t.resource.as_mut())
                             {
                                 r.discovered = true;
-                                if r.amount > 0 {
-                                    found_kinds.insert(r.kind);
+                                if r.amount > 0 && found_kind.is_none() {
+                                    found_kind = Some(r.kind);
+                                    found_size = if r.amount >= 12 {
+                                        3
+                                    } else if r.amount >= 6 {
+                                        2
+                                    } else {
+                                        1
+                                    };
                                 }
                             }
                         }
-                        if !found_kinds.is_empty() {
+                        self.resource_signs.retain(|s| s.coord != target);
+                        self.resource_signs.push(ResourceSign {
+                            coord: target,
+                            owner: w.owner,
+                            kind: found_kind,
+                            size: found_size,
+                            remaining_ticks: 2_400,
+                        });
+                        if let Some(rk) = found_kind {
                             self.push_message(
                                 w.owner,
                                 MessageCategory::Geology,
                                 "Geologe fand Rohstoffe",
-                                format!("Entdeckte Vorkommen: {:?}.", found_kinds),
+                                format!("Rohstofffund: {:?} (Groesse {found_size}/3).", rk),
                                 Some(target),
                             );
                         }
-                        self.release_worker_to_warehouse(wid, w.owner);
+                        if let Some(next_wp) = waypoints.pop() {
+                            target = next_wp;
+                            remaining_ticks = 18;
+                            if let Some(wm) = self.workers.get_mut(&wid) {
+                                wm.coord = target;
+                                wm.task = WorkerTask::GeologistSurveying {
+                                    center_flag,
+                                    remaining_ticks,
+                                    target,
+                                    waypoints,
+                                };
+                            }
+                        } else {
+                            self.release_worker_to_warehouse(wid, w.owner);
+                        }
                     } else if let Some(wm) = self.workers.get_mut(&wid) {
                         wm.coord = target;
                         wm.task = WorkerTask::GeologistSurveying {
                             center_flag,
                             remaining_ticks,
                             target,
+                            waypoints,
                         };
                     }
                 }
                 WorkerTask::ScoutExploring {
                     center_flag,
                     mut remaining_ticks,
-                    target,
+                    mut target,
+                    mut waypoints,
                 } => {
                     remaining_ticks = remaining_ticks.saturating_sub(1);
                     if remaining_ticks == 0 {
-                        self.release_worker_to_warehouse(wid, w.owner);
+                        if let Some(next_wp) = waypoints.pop() {
+                            target = next_wp;
+                            remaining_ticks = 16;
+                            if let Some(wm) = self.workers.get_mut(&wid) {
+                                wm.coord = target;
+                                wm.task = WorkerTask::ScoutExploring {
+                                    center_flag,
+                                    remaining_ticks,
+                                    target,
+                                    waypoints,
+                                };
+                            }
+                        } else {
+                            self.release_worker_to_warehouse(wid, w.owner);
+                        }
                     } else if let Some(wm) = self.workers.get_mut(&wid) {
                         wm.coord = target;
                         wm.task = WorkerTask::ScoutExploring {
                             center_flag,
                             remaining_ticks,
                             target,
+                            waypoints,
                         };
                     }
                 }
+                WorkerTask::DuelingAtFlag { .. } => {}
                 WorkerTask::Attacking {
                     source_building,
                     target_building,
@@ -2811,24 +3142,518 @@ impl Simulation {
         };
         match self.try_recruit_worker_from_warehouse(owner, flag_id, kind) {
             Ok((_wh_id, wid)) => {
+                let mut waypoints: Vec<TileCoord> = self
+                    .map
+                    .tiles_in_radius(
+                        flag_coord,
+                        if kind == WorkerKind::Geologist { 4 } else { 7 },
+                    )
+                    .into_iter()
+                    .filter(|&c| {
+                        c != flag_coord
+                            && self
+                                .map
+                                .tile(c)
+                                .is_some_and(|t| t.terrain.is_passable_land())
+                    })
+                    .step_by(if kind == WorkerKind::Geologist { 5 } else { 9 })
+                    .take(5)
+                    .collect();
+                let first_target = waypoints.pop().unwrap_or(flag_coord);
                 if let Some(w) = self.workers.get_mut(&wid) {
                     w.coord = flag_coord;
                     w.task = if kind == WorkerKind::Geologist {
                         WorkerTask::GeologistSurveying {
                             center_flag: flag_id,
-                            remaining_ticks: 25,
-                            target: flag_coord,
+                            remaining_ticks: 18,
+                            target: first_target,
+                            waypoints,
                         }
                     } else {
                         WorkerTask::ScoutExploring {
                             center_flag: flag_id,
-                            remaining_ticks: 60,
-                            target: flag_coord,
+                            remaining_ticks: 16,
+                            target: first_target,
+                            waypoints,
                         }
                     };
                 }
             }
             Err(r) => self.reject(owner, format!("Spezialist nicht verfuegbar: {r:?}"), None),
+        }
+    }
+
+    /// Startet eine sichtbare Aussenarbeit-Tour fuer Holzfäller, Förster, Steinmetz, Bauer, Jäger & Fischer (#36).
+    fn try_start_outdoor_field_work(&mut self, bid: BuildingId, wid: WorkerId) -> bool {
+        let Some(b) = self.buildings.get(&bid).cloned() else {
+            return false;
+        };
+        let (action, target_opt) = match b.kind {
+            BuildingKind::Woodcutter => (
+                FieldActionKind::ChopTree,
+                self.map.tiles_in_radius(b.coord, 6).into_iter().find(|&c| {
+                    self.map
+                        .tile(c)
+                        .is_some_and(|t| matches!(t.object, types::MapObject::Tree { stage: 3 }))
+                }),
+            ),
+            BuildingKind::Forester => (
+                FieldActionKind::PlantTree,
+                self.map.tiles_in_radius(b.coord, 6).into_iter().find(|&c| {
+                    self.map.tile(c).is_some_and(|t| {
+                        t.owner == Some(b.owner)
+                            && t.terrain.is_fertile()
+                            && t.object == types::MapObject::None
+                            && t.building_id.is_none()
+                            && t.flag_id.is_none()
+                            && t.road_ids.iter().all(|r| r.is_none())
+                    })
+                }),
+            ),
+            BuildingKind::Quarry => (
+                FieldActionKind::ChipStone,
+                self.map.tiles_in_radius(b.coord, 6).into_iter().find(|&c| {
+                    self.map.tile(c).is_some_and(|t| {
+                        matches!(t.object, types::MapObject::Stone { remaining } if remaining > 0)
+                    })
+                }),
+            ),
+            BuildingKind::Farm => (
+                FieldActionKind::PlowAndHarvestWheat,
+                self.map.tiles_in_radius(b.coord, 3).into_iter().find(|&c| {
+                    c != b.coord
+                        && self.map.tile(c).is_some_and(|t| {
+                            t.owner == Some(b.owner)
+                                && t.terrain.is_fertile()
+                                && t.building_id.is_none()
+                                && t.flag_id.is_none()
+                                && t.road_ids.iter().all(|r| r.is_none())
+                                && matches!(
+                                    t.object,
+                                    types::MapObject::None | types::MapObject::Wheat { .. }
+                                )
+                        })
+                }),
+            ),
+            BuildingKind::Hunter => (
+                FieldActionKind::HuntWildlife,
+                self.wildlife
+                    .values()
+                    .find(|wl| WorldMap::distance(b.coord, wl.coord) <= 8)
+                    .map(|wl| wl.coord)
+                    .or_else(|| {
+                        self.map.tiles_in_radius(b.coord, 5).into_iter().find(|&c| {
+                            c != b.coord
+                                && self
+                                    .map
+                                    .tile(c)
+                                    .is_some_and(|t| t.terrain.is_passable_land())
+                        })
+                    }),
+            ),
+            BuildingKind::Fisher => (
+                FieldActionKind::CastFishingRod,
+                self.map.tiles_in_radius(b.coord, 6).into_iter().find(|&c| {
+                    self.map.tile(c).is_some_and(|t| {
+                        t.terrain.is_passable_land()
+                            && self.map.neighbors(c).into_iter().any(|(_, n)| {
+                                self.map.tile(n).is_some_and(|nt| {
+                                    nt.resource.is_some_and(|r| {
+                                        r.kind == ResourceKind::Fish && r.amount > 0
+                                    })
+                                })
+                            })
+                    })
+                }),
+            ),
+            _ => return false,
+        };
+
+        let Some(target) = target_opt else {
+            return false;
+        };
+
+        // Kurzen direkten Schritt-Pfad ueber das Gelaende erzeugen (max 8 Schritte)
+        let mut path = vec![b.coord];
+        let mut cur = b.coord;
+        for _ in 0..10 {
+            if cur == target {
+                break;
+            }
+            if let Some((_, next)) = self
+                .map
+                .neighbors(cur)
+                .into_iter()
+                .min_by_key(|&(_, n)| WorldMap::distance(n, target))
+            {
+                path.push(next);
+                cur = next;
+            } else {
+                break;
+            }
+        }
+
+        if let Some(w) = self.workers.get_mut(&wid) {
+            w.task = WorkerTask::OutdoorFieldWork {
+                building_id: bid,
+                action,
+                home_coord: b.coord,
+                target_coord: target,
+                path,
+                step_index: 0,
+                step_progress: 0,
+                stage: 0,
+                action_ticks_left: 16,
+                carrying_output: None,
+            };
+            return true;
+        }
+        false
+    }
+
+    fn apply_outdoor_field_action(
+        &mut self,
+        bid: BuildingId,
+        action: FieldActionKind,
+        target: TileCoord,
+    ) -> Option<WareKind> {
+        let b = self.buildings.get(&bid).cloned()?;
+        match action {
+            FieldActionKind::ChopTree => {
+                if self
+                    .map
+                    .tile(target)
+                    .is_some_and(|t| matches!(t.object, types::MapObject::Tree { stage: 3 }))
+                {
+                    self.map.clear_object_at(target);
+                    Some(WareKind::Wood)
+                } else {
+                    None
+                }
+            }
+            FieldActionKind::PlantTree => {
+                if let Some(t) = self.map.tile_mut(target)
+                    && t.object == types::MapObject::None
+                    && t.building_id.is_none()
+                    && t.flag_id.is_none()
+                {
+                    t.object = types::MapObject::Tree { stage: 1 };
+                    self.map.recompute_build_sites_around(target);
+                }
+                None
+            }
+            FieldActionKind::ChipStone => {
+                let mut mined = false;
+                let mut cleared = false;
+                if let Some(t) = self.map.tile_mut(target)
+                    && let types::MapObject::Stone { remaining } = &mut t.object
+                    && *remaining > 0
+                {
+                    *remaining -= 1;
+                    mined = true;
+                    if *remaining == 0 {
+                        cleared = true;
+                    }
+                }
+                if cleared {
+                    self.map.clear_object_at(target);
+                }
+                if mined { Some(WareKind::Stone) } else { None }
+            }
+            FieldActionKind::PlowAndHarvestWheat => {
+                if let Some(t) = self.map.tile_mut(target) {
+                    match t.object {
+                        types::MapObject::Wheat { stage } if stage >= 3 => {
+                            t.object = types::MapObject::Wheat { stage: 1 };
+                            Some(WareKind::Grain)
+                        }
+                        _ => {
+                            t.object = types::MapObject::Wheat { stage: 2 };
+                            Some(WareKind::Grain)
+                        }
+                    }
+                } else {
+                    None
+                }
+            }
+            FieldActionKind::HuntWildlife => {
+                // Erlegt das naechste Wildtier in Reichweite (falls vorhanden) und liefert Fleisch
+                let prey = self
+                    .wildlife
+                    .iter()
+                    .find(|(_, wl)| WorldMap::distance(wl.coord, target) <= 2)
+                    .map(|(&id, _)| id);
+                if let Some(pid) = prey {
+                    self.wildlife.remove(&pid);
+                }
+                let _ = b;
+                Some(WareKind::Meat)
+            }
+            FieldActionKind::CastFishingRod => {
+                let fish_tile = self.map.neighbors(target).into_iter().find_map(|(_, n)| {
+                    self.map.tile(n).and_then(|nt| {
+                        nt.resource
+                            .filter(|r| r.kind == ResourceKind::Fish && r.amount > 0)
+                            .map(|_| n)
+                    })
+                });
+                if let Some(ft) = fish_tile
+                    && let Some(r) = self.map.tile_mut(ft).and_then(|t| t.resource.as_mut())
+                {
+                    r.amount = r.amount.saturating_sub(1);
+                    return Some(WareKind::Fish);
+                }
+                None
+            }
+        }
+    }
+
+    fn spawn_initial_wildlife(&mut self) {
+        let kinds = [
+            WildlifeKind::Rabbit,
+            WildlifeKind::Deer,
+            WildlifeKind::Fox,
+            WildlifeKind::Sheep,
+        ];
+        let mut count = 0usize;
+        let stride = ((self.map.width as usize * self.map.height as usize) / 14).max(17);
+        for idx in (0..self.map.tiles.len()).step_by(stride) {
+            if count >= 18 {
+                break;
+            }
+            let t = &self.map.tiles[idx];
+            if t.terrain.is_fertile() && t.building_id.is_none() && t.flag_id.is_none() {
+                let x = (idx % self.map.width as usize) as u16;
+                let y = (idx / self.map.width as usize) as u16;
+                let id = self.next_wildlife_id;
+                self.next_wildlife_id += 1;
+                self.wildlife.insert(
+                    id,
+                    Wildlife {
+                        id,
+                        kind: kinds[count % kinds.len()],
+                        coord: TileCoord::new(x, y),
+                        facing: Direction::East,
+                        move_cooldown: 10 + (count as u8 % 10),
+                    },
+                );
+                count += 1;
+            }
+        }
+    }
+
+    fn tick_wildlife(&mut self) {
+        let ids: Vec<WildlifeId> = self.wildlife.keys().copied().collect();
+        for id in ids {
+            let Some(wl) = self.wildlife.get(&id).cloned() else {
+                continue;
+            };
+            if wl.move_cooldown > 0 {
+                if let Some(m) = self.wildlife.get_mut(&id) {
+                    m.move_cooldown -= 1;
+                }
+                continue;
+            }
+            let dir_idx = (self.rng.next_u64() % 6) as usize;
+            let dir = Direction::ALL[dir_idx];
+            let next_c = self.map.neighbor(wl.coord, dir).filter(|&n| {
+                self.map.tile(n).is_some_and(|t| {
+                    if wl.kind == WildlifeKind::Duck {
+                        t.terrain.is_water()
+                    } else {
+                        t.terrain.is_passable_land() && t.building_id.is_none()
+                    }
+                })
+            });
+            if let Some(m) = self.wildlife.get_mut(&id) {
+                if let Some(nc) = next_c {
+                    m.coord = nc;
+                    m.facing = dir;
+                }
+                m.move_cooldown = 18;
+            }
+        }
+    }
+
+    fn tick_resource_signs(&mut self) {
+        for sign in &mut self.resource_signs {
+            sign.remaining_ticks = sign.remaining_ticks.saturating_sub(1);
+        }
+        self.resource_signs.retain(|s| s.remaining_ticks > 0);
+    }
+
+    fn tick_active_duels(&mut self) {
+        let duel_ids: Vec<u32> = self.active_duels.keys().copied().collect();
+        for did in duel_ids {
+            let Some(mut duel) = self.active_duels.remove(&did) else {
+                continue;
+            };
+            duel.tick_phase = duel.tick_phase.wrapping_add(1);
+            if !duel.tick_phase.is_multiple_of(4) {
+                self.active_duels.insert(did, duel);
+                continue;
+            }
+            let att_kind = self
+                .workers
+                .get(&duel.attacker_id)
+                .map_or(WorkerKind::SoldierPrivate, |w| w.kind);
+            let outcome = resolve_duel(&mut self.rng, att_kind, duel.defender_kind);
+            if outcome.attacker_won {
+                duel.defender_hp -= 2;
+            } else {
+                duel.attacker_hp -= 2;
+            }
+
+            if duel.defender_hp <= 0 {
+                self.combat_stats.defenders_lost += 1;
+                if let Some(def_wid) = duel.defender_id {
+                    self.workers.remove(&def_wid);
+                    if let Some(tb) = self.buildings.get_mut(&duel.target_building)
+                        && let BuildingState::Active { garrison, .. } = &mut tb.state
+                    {
+                        garrison.retain(|&id| id != def_wid);
+                    }
+                } else if let Some(wh) = self
+                    .buildings
+                    .get_mut(&duel.target_building)
+                    .and_then(|b| b.warehouse.as_mut())
+                {
+                    wh.take_worker(duel.defender_kind);
+                }
+
+                let remaining = self.count_defenders(duel.target_building);
+                let att_owner = self.workers.get(&duel.attacker_id).map_or(0, |w| w.owner);
+                if remaining == 0 {
+                    self.capture_building(duel.target_building, att_owner, duel.attacker_id);
+                } else if let Some(wm) = self.workers.get_mut(&duel.attacker_id) {
+                    wm.task = WorkerTask::Attacking {
+                        source_building: duel.source_building,
+                        target_building: duel.target_building,
+                        path: vec![duel.coord],
+                        step_index: 0,
+                        step_progress: 0,
+                    };
+                }
+            } else if duel.attacker_hp <= 0 {
+                self.combat_stats.attackers_lost += 1;
+                self.workers.remove(&duel.attacker_id);
+                if let Some(def_wid) = duel.defender_id
+                    && let Some(wm) = self.workers.get_mut(&def_wid)
+                {
+                    wm.task = WorkerTask::Garrisoned {
+                        building_id: duel.target_building,
+                    };
+                }
+            } else {
+                self.active_duels.insert(did, duel);
+            }
+        }
+    }
+
+    fn tick_projectiles(&mut self) {
+        let pids: Vec<ProjectileId> = self.projectiles.keys().copied().collect();
+        for pid in pids {
+            let Some(mut proj) = self.projectiles.remove(&pid) else {
+                continue;
+            };
+            proj.progress_pct = proj.progress_pct.saturating_add(12);
+            if proj.progress_pct >= 100 {
+                // Einschlag am feindlichen Militaergebaeude: eliminiert 1 Verteidiger (oder zerstoert leeres Gebaeude)
+                let killed = if let Some(b) = self.buildings.get_mut(&proj.target_building)
+                    && let BuildingState::Active { garrison, .. } = &mut b.state
+                {
+                    garrison.pop()
+                } else {
+                    None
+                };
+                if let Some(sid) = killed {
+                    self.workers.remove(&sid);
+                    self.combat_stats.defenders_lost += 1;
+                    self.push_message(
+                        proj.owner,
+                        MessageCategory::Military,
+                        "Katapult-Treffer!",
+                        "Ein Katapultgeschoss hat einen feindlichen Verteidiger ausgeschaltet.",
+                        Some(proj.to),
+                    );
+                } else if self
+                    .buildings
+                    .get(&proj.target_building)
+                    .is_some_and(|b| b.kind.is_military())
+                {
+                    self.demolish_building(proj.owner, proj.target_building, true);
+                }
+            } else {
+                self.projectiles.insert(pid, proj);
+            }
+        }
+    }
+
+    /// Speichert einen Statistik-Datenpunkt fuer alle Spieler (Issue #42).
+    pub fn record_history_sample(&mut self) {
+        let pids: Vec<PlayerId> = self.players.keys().copied().collect();
+        for pid in pids {
+            let land_tiles = self
+                .map
+                .tiles
+                .iter()
+                .filter(|t| t.owner == Some(pid))
+                .count() as u32;
+            let buildings = self.buildings.values().filter(|b| b.owner == pid).count() as u32;
+            let mut wares = 0u32;
+            let mut settlers = 0u32;
+            let mut military = 0u32;
+            let mut gold_coins = 0u32;
+            let mut active_prod_count = 0u32;
+            let mut working_prod_count = 0u32;
+
+            for b in self.buildings.values().filter(|b| b.owner == pid) {
+                if let Some(wh) = &b.warehouse {
+                    wares += wh.wares.values().sum::<u32>();
+                    gold_coins += wh.ware_count(WareKind::GoldCoin);
+                    for (&wk, &cnt) in &wh.workers {
+                        settlers += cnt;
+                        if wk.is_soldier() {
+                            military += cnt;
+                        }
+                    }
+                }
+                if let BuildingState::Active {
+                    wait_reason,
+                    garrison,
+                    ..
+                } = &b.state
+                {
+                    military += garrison.len() as u32;
+                    if !b.kind.is_warehouse() && !b.kind.is_military() {
+                        active_prod_count += 1;
+                        if wait_reason.is_none() {
+                            working_prod_count += 1;
+                        }
+                    }
+                }
+            }
+            settlers += self.workers.values().filter(|w| w.owner == pid).count() as u32;
+            wares += self.wares.values().filter(|w| w.owner == pid).count() as u32;
+            let productivity_pct = (working_prod_count * 100)
+                .checked_div(active_prod_count)
+                .map_or(100, |v| v.min(100) as u8);
+
+            if let Some(ps) = self.players.get_mut(&pid) {
+                ps.history.push(PlayerHistoryPoint {
+                    tick: self.tick,
+                    land_tiles,
+                    buildings,
+                    settlers,
+                    wares,
+                    military,
+                    gold_coins,
+                    productivity_pct,
+                });
+                if ps.history.len() > 240 {
+                    ps.history.remove(0);
+                }
+            }
         }
     }
 
@@ -3267,45 +4092,46 @@ impl Simulation {
         };
 
         if let Some((def_wid_opt, def_kind)) = defender_opt {
-            let outcome = resolve_duel(&mut self.rng, attacker.kind, def_kind);
-            if outcome.attacker_won {
-                self.combat_stats.defenders_lost += 1;
-                if let Some(def_wid) = def_wid_opt {
-                    self.workers.remove(&def_wid);
-                    if let Some(tb) = self.buildings.get_mut(&target_building)
-                        && let BuildingState::Active { garrison, .. } = &mut tb.state
-                    {
-                        garrison.retain(|&id| id != def_wid);
-                    }
-                } else if let Some(wh) = self
-                    .buildings
-                    .get_mut(&target_building)
-                    .and_then(|b| b.warehouse.as_mut())
-                {
-                    wh.take_worker(def_kind);
-                }
-
-                // Pruefen, ob das Gebaeude nun unverteidigt ist -> Eroberung!
-                let remaining_defenders = self.count_defenders(target_building);
-                if remaining_defenders == 0 {
-                    self.capture_building(target_building, attacker.owner, attacker_wid);
-                } else {
-                    // Angreifer kaempft im naechsten Schritt weiter
-                    if let Some(wm) = self.workers.get_mut(&attacker_wid) {
-                        wm.coord = target.coord;
-                        wm.task = WorkerTask::Attacking {
-                            source_building,
-                            target_building,
-                            path: vec![target.coord],
-                            step_index: 0,
-                            step_progress: 0,
-                        };
-                    }
-                }
-            } else {
-                self.combat_stats.attackers_lost += 1;
-                self.workers.remove(&attacker_wid);
+            // Sichtbares 1-gegen-1-Schwertduell vor der Fahne des Zielgebaeudes starten (#39)!
+            let duel_coord = self
+                .roads
+                .flags
+                .get(&target.flag_id)
+                .map(|f| f.coord)
+                .unwrap_or(target.coord);
+            let duel_id = self.next_duel_id;
+            self.next_duel_id += 1;
+            if let Some(wm) = self.workers.get_mut(&attacker_wid) {
+                wm.coord = duel_coord;
+                wm.task = WorkerTask::DuelingAtFlag {
+                    duel_id,
+                    target_building,
+                };
             }
+            if let Some(def_wid) = def_wid_opt
+                && let Some(dm) = self.workers.get_mut(&def_wid)
+            {
+                dm.coord = duel_coord;
+                dm.task = WorkerTask::DuelingAtFlag {
+                    duel_id,
+                    target_building,
+                };
+            }
+            self.active_duels.insert(
+                duel_id,
+                ActiveDuel {
+                    id: duel_id,
+                    coord: duel_coord,
+                    target_building,
+                    source_building,
+                    attacker_id: attacker_wid,
+                    defender_id: def_wid_opt,
+                    defender_kind: def_kind,
+                    attacker_hp: (3 + attacker.kind.soldier_rank().unwrap_or(1)) as i8,
+                    defender_hp: (3 + def_kind.soldier_rank().unwrap_or(1)) as i8,
+                    tick_phase: 0,
+                },
+            );
         } else {
             // Unverteidigtes Gebaeude sofort erobern!
             self.capture_building(target_building, attacker.owner, attacker_wid);
@@ -3815,6 +4641,23 @@ impl Simulation {
             h.write_u16(ship.coord.y);
             h.write_u32(ship.cargo_wares.len() as u32);
         }
+        for (&wid, wl) in &self.wildlife {
+            h.write_u32(wid);
+            h.write_u8(wl.kind as u8);
+            h.write_u16(wl.coord.x);
+            h.write_u16(wl.coord.y);
+        }
+        for (&did, duel) in &self.active_duels {
+            h.write_u32(did);
+            h.write_u8(duel.tick_phase);
+            h.write_i32(duel.attacker_hp as i32);
+            h.write_i32(duel.defender_hp as i32);
+        }
+        for (&pid, proj) in &self.projectiles {
+            h.write_u32(pid);
+            h.write_u8(proj.progress_pct);
+        }
+        h.write_u32(self.resource_signs.len() as u32);
         h.finish()
     }
 }

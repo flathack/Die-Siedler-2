@@ -10,11 +10,24 @@ use crate::types::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Ein einzelner Knoten des Kartenrasters.
+/// Ein einzelner Knoten des Kartenrasters (inkl. beider Siedler-2-Dreiecke T1/T2 und Gouraud-Wert).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tile {
     pub elevation: u8,
+    /// Oberes/rechtes Dreieck (`T1` / RSU).
     pub terrain: Terrain,
+    /// Unteres/linkes Dreieck (`T2` / USD) fuer echte Siedler-2-Dreiecks-Uebergaenge (#30).
+    #[serde(default = "default_meadow")]
+    pub terrain_usd: Terrain,
+    /// Gouraud-Beleuchtungswert (`0..255`, Standard 128).
+    #[serde(default = "default_gouraud")]
+    pub gouraud: u8,
+    /// Ob flaches Wasser fuer Ruderboot-Wasserwege geeignet ist (#37).
+    #[serde(default)]
+    pub waterway_passable: bool,
+    /// Optionaler Original-Wert aus WLD-Ebene 8 (`build_quality`) fuer Referenzpruefungen (#30).
+    #[serde(default)]
+    pub wld_build_quality: Option<u8>,
     pub object: MapObject,
     pub resource: Option<ResourceDeposit>,
     pub harbor_spot: bool,
@@ -26,11 +39,23 @@ pub struct Tile {
     pub cached_site: Option<BuildSiteQuality>,
 }
 
+fn default_meadow() -> Terrain {
+    Terrain::Meadow
+}
+
+fn default_gouraud() -> u8 {
+    128
+}
+
 impl Default for Tile {
     fn default() -> Self {
         Self {
             elevation: 10,
             terrain: Terrain::Meadow,
+            terrain_usd: Terrain::Meadow,
+            gouraud: 128,
+            waterway_passable: false,
+            wld_build_quality: None,
             object: MapObject::None,
             resource: None,
             harbor_spot: false,
@@ -616,6 +641,21 @@ impl WorldMap {
             },
         ];
 
+        // Kuesten- und Wasser-Hilfsfelder sowie Gouraud-Beleuchtung synchronisieren
+        for i in 0..map.tiles.len() {
+            map.tiles[i].terrain_usd = map.tiles[i].terrain;
+        }
+        // Kleiner Fluss/Teich im Nordwesten fuer Boot-Wasserwege markieren
+        for y in 27..29 {
+            for x in 10..=26 {
+                if let Some(t) = map.tile_mut(TileCoord::new(x, y))
+                    && t.terrain == Terrain::Water
+                {
+                    t.waterway_passable = true;
+                }
+            }
+        }
+        map.recompute_gouraud();
         map.recompute_all_build_sites();
         map
     }
@@ -674,8 +714,108 @@ impl WorldMap {
                 coord: TileCoord::new(28, 12),
             },
         ];
+        for i in 0..map.tiles.len() {
+            map.tiles[i].terrain_usd = map.tiles[i].terrain;
+            if map.tiles[i].terrain == Terrain::Water {
+                map.tiles[i].waterway_passable = true;
+            }
+        }
+        map.recompute_gouraud();
         map.recompute_all_build_sites();
         map
+    }
+
+    /// Grosse 256x256-Kontinentkarte fuer den 60-FPS-Grosssiedlungs-Lasttest (Issue #50).
+    pub fn builtin_large_256_map() -> Self {
+        let mut map = Self::new(
+            "Grosser Kontinent (256x256)",
+            "builtin:continent-256-v1",
+            256,
+            256,
+            LandscapeTheme::Greenland,
+        );
+        for y in 0..map.height {
+            for x in 0..map.width {
+                let c = TileCoord::new(x, y);
+                let dx = x as i32 - 128;
+                let dy = y as i32 - 128;
+                let r2 = dx * dx + dy * dy;
+                let t = map.tile_mut(c).unwrap();
+                if r2 > 118 * 118 {
+                    t.terrain = Terrain::Water;
+                    t.elevation = 6;
+                } else if r2 > 112 * 112 {
+                    t.terrain = Terrain::Coast;
+                    t.elevation = 8;
+                } else if (x % 64 > 26 && x % 64 < 38) && (y % 64 > 26 && y % 64 < 38) {
+                    t.terrain = Terrain::Mountain;
+                    t.elevation = 15;
+                    t.resource = Some(ResourceDeposit {
+                        kind: match (x + y) % 4 {
+                            0 => ResourceKind::Coal,
+                            1 => ResourceKind::IronOre,
+                            2 => ResourceKind::GoldOre,
+                            _ => ResourceKind::Granite,
+                        },
+                        amount: 14,
+                        discovered: false,
+                    });
+                } else {
+                    t.terrain = Terrain::Meadow;
+                    t.elevation = 10 + (((x as i32 * 3 + y as i32 * 5) % 3) as u8);
+                    if (x * 7 + y * 13) % 19 == 0 {
+                        t.object = MapObject::Tree { stage: 3 };
+                    } else if (x * 11 + y * 17) % 53 == 0 {
+                        t.object = MapObject::Stone { remaining: 6 };
+                    }
+                }
+                t.terrain_usd = t.terrain;
+            }
+        }
+        let starts = [(64u16, 64u16), (192, 64), (64, 192), (192, 192)];
+        for (slot, &(sx, sy)) in starts.iter().enumerate() {
+            for c in map.tiles_in_radius(TileCoord::new(sx, sy), 4) {
+                if let Some(t) = map.tile_mut(c) {
+                    t.terrain = Terrain::Meadow;
+                    t.terrain_usd = Terrain::Meadow;
+                    t.elevation = 10;
+                    t.object = MapObject::None;
+                }
+            }
+            map.start_points.push(StartPoint {
+                slot: slot as u8,
+                coord: TileCoord::new(sx, sy),
+            });
+        }
+        map.recompute_gouraud();
+        map.recompute_all_build_sites();
+        map
+    }
+
+    /// Berechnet weiche Gouraud-Schattierungswerte (`0..255`) aus den Nachbarhoehen.
+    pub fn recompute_gouraud(&mut self) {
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let c = TileCoord::new(x, y);
+                let e = self.tile(c).map_or(10, |t| t.elevation) as i16;
+                let w = self
+                    .neighbor(c, Direction::West)
+                    .and_then(|n| self.tile(n))
+                    .map_or(e, |t| t.elevation as i16);
+                let nw = self
+                    .neighbor(c, Direction::NorthWest)
+                    .and_then(|n| self.tile(n))
+                    .map_or(e, |t| t.elevation as i16);
+                let se = self
+                    .neighbor(c, Direction::SouthEast)
+                    .and_then(|n| self.tile(n))
+                    .map_or(e, |t| t.elevation as i16);
+                let diff = (e - w) * 14 + (e - nw) * 10 - (se - e) * 6;
+                if let Some(t) = self.tile_mut(c) {
+                    t.gouraud = (128 + diff).clamp(48, 235) as u8;
+                }
+            }
+        }
     }
 }
 

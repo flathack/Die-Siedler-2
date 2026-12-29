@@ -137,7 +137,7 @@ html, body {
   color: var(--parchment-dim);
 }
 
-select, input[type="number"] {
+select, input[type="number"], input[type="text"] {
   background: #1b140e;
   color: var(--text-light);
   border: 1px solid var(--wood-border);
@@ -516,4 +516,85 @@ select, input[type="number"] {
   border-left: 2px solid var(--wood-border);
   padding: 12px;
   overflow-y: auto;
+}
+
+/* Klassisches S2-Aktionsmenue direkt ueber dem Feld (#40) */
+.tile-popup {
+  position: absolute;
+  min-width: 240px;
+  max-width: 320px;
+  background: linear-gradient(180deg, rgba(48, 35, 22, 0.98), rgba(29, 21, 14, 0.98));
+  border: 2px solid var(--gold);
+  border-radius: 9px;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.65);
+  z-index: 25;
+}
+
+.tile-popup-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 5px 9px;
+  background: #3d2c1c;
+  color: var(--gold-bright);
+  font-weight: 700;
+  font-size: 0.82rem;
+  border-bottom: 1px solid var(--wood-border);
+  border-radius: 7px 7px 0 0;
+}
+
+.tile-popup-body {
+  padding: 8px 9px;
+  font-size: 0.8rem;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.mini-filters {
+  display: flex;
+  gap: 3px;
+}
+
+.mini-filters .btn-xs.active {
+  background: var(--gold);
+  color: #1c1308;
+}
+
+.win-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 6px 10px;
+  background: #2b2016;
+  border-bottom: 1px solid var(--wood-border);
+  flex-wrap: wrap;
+}
+
+.eco-tab.active {
+  background: var(--gold);
+  color: #1c1308;
+}
+
+.stats-canvas {
+  width: 100%;
+  background: #14100c;
+  border: 1px solid var(--wood-border);
+  border-radius: 6px;
+  display: block;
+}
+
+.asset-preview {
+  margin-top: 8px;
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  padding: 8px;
+  background: rgba(18, 14, 10, 0.8);
+  border: 1px solid var(--wood-border);
+  border-radius: 6px;
+}
+
+#asset-preview-canvas {
+  border: 1px solid #59442d;
+  border-radius: 4px;
+  background: #0e0b08;
 }

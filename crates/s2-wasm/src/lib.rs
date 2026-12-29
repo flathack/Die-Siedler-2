@@ -2,19 +2,22 @@
 //! HD-Darstellung, Spielstaende, Editor und Splitscreen.
 
 use s2_formats::{
-    WldMap, inspect_bob, inspect_lst, parse_ger, parse_idx, parse_iff_lbm, parse_rtx, parse_wld,
+    RtxCommand, WldMap, decode_iff_lbm_rgba, decode_sound_lst, encode_wld, inspect_bob,
+    inspect_lst, parse_ger, parse_idx, parse_iff_lbm, parse_rtx, parse_wld,
 };
 use s2_inventory::{InventoryInputEntry, analyze_entries};
+use s2_render::mesh::{build_dual_triangle_terrain_vertices, terrain_vertices_as_f32};
 use s2_render::{
     Camera2D, RenderBackendKind, audit_hd_asset_pack, build_render_frame, builtin_hd_asset_manifest,
 };
 use s2_sim::editor::{EditorBrush, MapEditor};
 use s2_sim::map::{StartPoint, WorldMap};
+use s2_sim::replay::{LockstepSession, LockstepTurnPacket};
 use s2_sim::save::{deserialize_save, serialize_save};
 use s2_sim::scenario::{FreePlayConfig, builtin_test_campaign};
 use s2_sim::types::{
-    LandscapeTheme, MapObject, PlayerCommand, PlayerId, ResourceDeposit, ResourceKind, Terrain,
-    TileCoord,
+    BuildingKind, LandscapeTheme, MapObject, PlayerCommand, PlayerId, ResourceDeposit,
+    ResourceKind, Terrain, TileCoord, Wildlife, WildlifeKind,
 };
 use s2_sim::{Simulation, TickClock};
 use serde::Deserialize;
@@ -106,6 +109,22 @@ pub fn convert_wld_to_world_map(wld: &WldMap, source_id: &str) -> WorldMap {
 
         map.tiles[i].elevation = wld.heights[i];
         map.tiles[i].terrain = terrain;
+        let t2 = wld.terrain_t2[i] & 0x3F;
+        map.tiles[i].terrain_usd = match t2 {
+            0x05 | 0x06 => Terrain::Water,
+            0x04 => Terrain::Coast,
+            0x01 | 0x0B | 0x0C | 0x0D => Terrain::Mountain,
+            0x12 => Terrain::MountainMeadow,
+            0x02 => Terrain::Snow,
+            0x03 => Terrain::Swamp,
+            0x07 | 0x0E => Terrain::Desert,
+            0x10 => Terrain::Lava,
+            0x00 => Terrain::Savannah,
+            0x0F => Terrain::Steppe,
+            _ => Terrain::Meadow,
+        };
+        map.tiles[i].gouraud = wld.shading.get(i).copied().unwrap_or(128);
+        map.tiles[i].wld_build_quality = wld.build_quality.get(i).copied();
         map.tiles[i].object = object;
         map.tiles[i].resource = resource;
         map.tiles[i].harbor_spot = harbor_bit;
@@ -120,8 +139,23 @@ pub fn convert_wld_to_world_map(wld: &WldMap, source_id: &str) -> WorldMap {
             coord: TileCoord::new(x, y),
         })
         .collect();
+    map.recompute_gouraud();
     map.recompute_all_build_sites();
     map
+}
+
+/// Dekodiert eine lokal ausgewaehlte `.LBM`/`.BBM`-Datei in RGBA8-Pixel fuer lokale Vorschau (#29).
+#[wasm_bindgen]
+pub fn decode_local_lbm_rgba_json(bytes: &[u8]) -> Result<String, JsValue> {
+    let img = decode_iff_lbm_rgba(bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    serde_json::to_string(&img).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Dekodiert lokale `SOUND.LST`-Eintraege (PCM8 & XMIDI) fuer den Browser-Audioplayer (#29 & #46).
+#[wasm_bindgen]
+pub fn decode_local_sound_lst_json(bytes: &[u8]) -> Result<String, JsValue> {
+    let entries = decode_sound_lst(bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    serde_json::to_string(&entries).map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
 /// Deterministischer Referenzlauf fuer den Vergleich Nativ vs. Browser-WASM (Issue #4).
@@ -296,6 +330,86 @@ impl WasmGame {
             cameras: [cam0, cam1],
             backend: RenderBackendKind::WebGpu,
         })
+    }
+
+    /// Erstellt eine grosse 256x256-Kontinentpartie fuer den 60-FPS-Lasttest (#50).
+    pub fn new_large_256(
+        seed: u64,
+        viewport_w: f64,
+        viewport_h: f64,
+        dpr: f64,
+    ) -> Result<WasmGame, JsValue> {
+        let mut cfg = FreePlayConfig::vs_ai_skirmish(seed);
+        cfg.fog_of_war = false;
+        let sim = Simulation::new(WorldMap::builtin_large_256_map(), cfg)
+            .map_err(|e| JsValue::from_str(&e))?;
+        let mut cam0 = Camera2D::new(viewport_w, viewport_h, dpr);
+        let mut cam1 = Camera2D::new(viewport_w, viewport_h, dpr);
+        cam0.focus_tile(&sim.map, sim.map.start_points[0].coord);
+        cam1.focus_tile(&sim.map, sim.map.start_points[1].coord);
+        Ok(Self {
+            sim,
+            clock: TickClock::default(),
+            cameras: [cam0, cam1],
+            backend: RenderBackendKind::WebGpu,
+        })
+    }
+
+    /// Wendet ein lokal importiertes Gold-1.51-`.RTX`-Missionsskript auf die laufende Karte an (#44).
+    pub fn apply_rtx_script(&mut self, rtx_bytes: &[u8]) -> String {
+        let info = parse_rtx(rtx_bytes);
+        for cmd in &info.parsed_commands {
+            match *cmd {
+                RtxCommand::SetHarborAllowed { allowed } => {
+                    self.sim.map.harbors_allowed = allowed;
+                }
+                RtxCommand::AddAnimal { x, y, species_id } => {
+                    let c = TileCoord::new(x, y);
+                    if self.sim.map.in_bounds(c) {
+                        let id = self.sim.next_wildlife_id;
+                        self.sim.next_wildlife_id += 1;
+                        let kind = match species_id {
+                            1 => WildlifeKind::Rabbit,
+                            2 => WildlifeKind::Fox,
+                            3 | 4 => WildlifeKind::Deer,
+                            5 => WildlifeKind::Duck,
+                            _ => WildlifeKind::Sheep,
+                        };
+                        self.sim.wildlife.insert(
+                            id,
+                            Wildlife {
+                                id,
+                                kind,
+                                coord: c,
+                                facing: s2_sim::types::Direction::East,
+                                move_cooldown: 12,
+                            },
+                        );
+                    }
+                }
+                RtxCommand::SetPortal { x, y } => {
+                    self.sim.scenario.current_victory = Some(
+                        s2_sim::types::VictoryCondition::ReachPortal(TileCoord::new(x, y)),
+                    );
+                }
+                RtxCommand::DisableHouse { house_id } => {
+                    if let Some(&bk) = BuildingKind::ALL.get(house_id as usize)
+                        && let Some(def) = &mut self.sim.scenario.active
+                    {
+                        def.locked_buildings.insert(bk);
+                    }
+                }
+                _ => {}
+            }
+        }
+        serde_json::to_string(&info).unwrap_or_default()
+    }
+
+    /// Liefert den fertigen GPU-Dreiecks-Terrain-Vertexpuffer (9 f32 pro Vertex) fuer WebGL2/WebGPU (#32).
+    pub fn terrain_mesh_f32(&self, viewer: PlayerId, slot: usize) -> Vec<f32> {
+        let cam = &self.cameras[slot.min(1)];
+        let verts = build_dual_triangle_terrain_vertices(&self.sim, viewer, cam);
+        terrain_vertices_as_f32(&verts)
     }
 
     pub fn new_from_wld(
@@ -627,9 +741,134 @@ impl WasmEditor {
             .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
+    /// Exportiert die selbst erstellte Karte als S2-kompatible `.WLD`-Binaerdatei (#48).
+    pub fn export_wld_bytes(&self) -> Result<Vec<u8>, JsValue> {
+        let m = self.editor.map();
+        let n = (m.width as usize) * (m.height as usize);
+        let mut heights = Vec::with_capacity(n);
+        let mut t1 = Vec::with_capacity(n);
+        let mut t2 = Vec::with_capacity(n);
+        let mut obj_idx = vec![0u8; n];
+        let mut obj_type = vec![0u8; n];
+        let mut resources = vec![0u8; n];
+        let mut shading = Vec::with_capacity(n);
+
+        let terr_byte = |t: Terrain, harbor: bool| -> u8 {
+            let base = match t {
+                Terrain::Water => 0x05,
+                Terrain::Coast => 0x04,
+                Terrain::Mountain => 0x01,
+                Terrain::MountainMeadow => 0x12,
+                Terrain::Snow => 0x02,
+                Terrain::Swamp => 0x03,
+                Terrain::Desert => 0x07,
+                Terrain::Lava => 0x10,
+                Terrain::Savannah => 0x00,
+                Terrain::Steppe => 0x0F,
+                Terrain::Meadow => 0x08,
+            };
+            if harbor { base | 0x40 } else { base }
+        };
+
+        for (i, tile) in m.tiles.iter().enumerate() {
+            heights.push(tile.elevation);
+            t1.push(terr_byte(tile.terrain, tile.harbor_spot));
+            t2.push(terr_byte(tile.terrain_usd, false));
+            shading.push(tile.gouraud);
+            match tile.object {
+                MapObject::Tree { stage } => {
+                    obj_type[i] = 0xC4;
+                    obj_idx[i] = stage;
+                }
+                MapObject::Stone { remaining } => {
+                    obj_type[i] = 0xCC;
+                    obj_idx[i] = remaining;
+                }
+                _ => {}
+            }
+            if let Some(r) = tile.resource {
+                resources[i] = match r.kind {
+                    ResourceKind::Water => 0x21,
+                    ResourceKind::Coal => 0x40 + (r.amount / 2).min(7),
+                    ResourceKind::IronOre => 0x48 + (r.amount / 2).min(7),
+                    ResourceKind::GoldOre => 0x50 + (r.amount / 2).min(7),
+                    ResourceKind::Granite => 0x58 + (r.amount / 2).min(7),
+                    ResourceKind::Fish => 0x87,
+                };
+            }
+        }
+
+        let wld = WldMap {
+            title: m.name.clone(),
+            author: "Die-Siedler-2 HD Editor".into(),
+            width: m.width,
+            height: m.height,
+            landscape_id: match m.theme {
+                LandscapeTheme::Greenland => 0,
+                LandscapeTheme::Wasteland => 1,
+                LandscapeTheme::Winter => 2,
+            },
+            max_players: m.start_points.len().max(1) as u8,
+            start_points: m
+                .start_points
+                .iter()
+                .map(|sp| (sp.coord.x, sp.coord.y))
+                .collect(),
+            heights,
+            terrain_t1: t1,
+            terrain_t2: t2,
+            roads: vec![0u8; n],
+            object_index: obj_idx,
+            object_type: obj_type,
+            animals: vec![0u8; n],
+            build_quality: vec![0u8; n],
+            resources,
+            shading,
+            harbor_spots: Vec::new(),
+            layer_summaries: Vec::new(),
+            open_notes: Vec::new(),
+        };
+        encode_wld(&wld).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
     pub fn import_exchange_json(&mut self, raw: &str) -> Result<(), JsValue> {
         self.editor = MapEditor::import_json(raw).map_err(|e| JsValue::from_str(&e))?;
         Ok(())
+    }
+}
+
+/// Deterministische Lockstep-Mehrspieler-Sitzung fuer den Browser (#49).
+#[wasm_bindgen]
+pub struct WasmLockstep {
+    session: LockstepSession,
+}
+
+#[wasm_bindgen]
+impl WasmLockstep {
+    #[wasm_bindgen(constructor)]
+    pub fn new(participants_json: &str, ticks_per_turn: u32) -> Result<WasmLockstep, JsValue> {
+        let participants: Vec<PlayerId> = serde_json::from_str(participants_json)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        Ok(Self {
+            session: LockstepSession::new(participants, ticks_per_turn as u64),
+        })
+    }
+
+    pub fn submit_packet_json(&mut self, packet_json: &str) -> Result<(), JsValue> {
+        let pkt: LockstepTurnPacket =
+            serde_json::from_str(packet_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        self.session.submit_packet(pkt);
+        Ok(())
+    }
+
+    pub fn try_advance_turn(&mut self, game: &mut WasmGame) -> Result<bool, JsValue> {
+        self.session
+            .try_advance_turn(&mut game.sim)
+            .map_err(|e| JsValue::from_str(&e))
+    }
+
+    pub fn current_turn(&self) -> u64 {
+        self.session.current_turn
     }
 }
 
